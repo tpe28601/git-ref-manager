@@ -50,6 +50,40 @@ Describe 'Find-RefConflicts' {
     }
 }
 
+Describe 'Find-RefConflicts（Windows 不分大小寫）' {
+    It '上層只差大小寫也算 D/F 衝突' {
+        $names = Get-OrdinalSortedNames @('refs/remotes/origin/Release')
+        $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($n in $names) { [void]$set.Add($n) }
+        $u = @([pscustomobject]@{ From = 'x'; To = 'refs/remotes/origin/release/1.2'; ObjectId = '0'; Action = '新增' })
+        @((Find-RefConflicts $u $names $set).Conflicts).Count | Should -Be 1
+    }
+    It '子分支只差大小寫也算 D/F 衝突' {
+        $names = Get-OrdinalSortedNames @('refs/remotes/origin/Feature/a')
+        $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($n in $names) { [void]$set.Add($n) }
+        $u = @([pscustomobject]@{ From = 'x'; To = 'refs/remotes/origin/feature'; ObjectId = '0'; Action = '新增' })
+        @((Find-RefConflicts $u $names $set).Conflicts).Count | Should -Be 1
+    }
+}
+
+Describe 'Test-SameGitUrl（origin 比對正規化）' {
+    It 'https／scp、結尾 .git、大小寫視為同一個' {
+        Test-SameGitUrl 'https://Git.Example.com/bios/platform.git' 'git@git.example.com:bios/platform' | Should -BeTrue
+        Test-SameGitUrl 'ssh://git@git.example.com:7999/bios/platform.git/' 'https://git.example.com/bios/platform' | Should -BeTrue
+    }
+    It '不同 Repo 仍然不同' {
+        Test-SameGitUrl 'https://git.example.com/bios/a' 'https://git.example.com/bios/b' | Should -BeFalse
+    }
+    It '本機路徑忽略斜線方向與大小寫；磁碟機代號不當成 scp' {
+        Test-SameGitUrl 'D:\Repos\X' 'd:/repos/x/' | Should -BeTrue
+        ConvertTo-GitUrlKey 'C:/x' | Should -Be 'c:/x'
+    }
+    It '兩邊都沒有 origin 視為相同' {
+        Test-SameGitUrl $null '' | Should -BeTrue
+    }
+}
+
 Describe 'Get-RepoSummary（submodule 單趟掃描）' {
     # git 偵測放 Describe 主體：-Skip: 在 discovery 階段求值，放 BeforeAll(run) 會永遠跳過
     $script:HasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
@@ -80,7 +114,7 @@ Describe 'Get-RepoSummary（submodule 單趟掃描）' {
         $s.commonDir | Should -Not -BeNullOrEmpty
     }
 
-    It '頂層＋巢狀 Submodule：total 只計頂層，paths 完整遞迴' -Skip:(-not $script:HasGit) {
+    It '頂層＋巢狀 Submodule：計數與 paths 都是完整遞迴（與勾選清單同一份）' -Skip:(-not $script:HasGit) {
         $src1 = Join-Path $TestDrive src1
         GitInit $src1; GitCommitFile $src1 's.txt'
         $main = Join-Path $TestDrive main2
@@ -97,8 +131,8 @@ Describe 'Get-RepoSummary（submodule 單趟掃描）' {
         git -C $main commit -q -m bump-sub1 2>&1 | Out-Null
         $s = Get-RepoSummary $main
         $s.ok | Should -BeTrue
-        $s.submodules.total | Should -Be 1          # 巢狀 sub1/sub2 不列入頂層計數
-        $s.submodules.initialized | Should -Be 1
+        $s.submodules.total | Should -Be 2          # 頂層 sub1＋巢狀 sub1/sub2
+        $s.submodules.initialized | Should -Be 2
         $paths = @($s.submodulePaths | ForEach-Object { $_.path })
         $paths | Should -Contain 'sub1'
         ($paths | Where-Object { $_ -match 'sub1/sub2' }).Count | Should -Be 1
@@ -140,5 +174,35 @@ Describe '驗證摘要 TTL 快取' {
         $c = New-SummaryCache 60
         Set-CachedSummary $c ([pscustomobject]@{ ok = $true; path = '   ' })
         Get-CachedSummary $c '' | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-RefPairUpdates（前進／B 較新／分岔）' {
+    $script:HasGit2 = [bool](Get-Command git -ErrorAction SilentlyContinue)
+    It 'B 比較新時預設略過、不倒退；Overwrite 才以 A 為準' -Skip:(-not $script:HasGit2) {
+        $root = Join-Path $TestDrive 'rp'
+        $seed = Join-Path $root 'seed'
+        New-Item -ItemType Directory -Force -Path $seed | Out-Null
+        git -C $seed init -q 2>&1 | Out-Null
+        git -C $seed config user.email t@example.com; git -C $seed config user.name t; git -C $seed config commit.gpgsign false
+        Set-Content -Path (Join-Path $seed 'a') -Value 1
+        git -C $seed add -A 2>&1 | Out-Null; git -C $seed commit -q -m c1 2>&1 | Out-Null
+        git -C $seed branch -M main 2>&1 | Out-Null
+        $up = Join-Path $root 'up.git'
+        git clone -q --bare $seed $up 2>&1 | Out-Null
+        $a = Join-Path $root 'A'; $b = Join-Path $root 'B'
+        git clone -q $up $a 2>&1 | Out-Null; git clone -q $up $b 2>&1 | Out-Null
+        Set-Content -Path (Join-Path $seed 'a') -Value 2
+        git -C $seed commit -q -am c2 2>&1 | Out-Null
+        git -C $b fetch -q $seed '+main:refs/remotes/origin/main' 2>&1 | Out-Null   # 只有 B 拿到新 commit
+        $m = Get-RefPairUpdates $a $b @('refs/remotes/origin') ''
+        $m.Update | Should -Be 0
+        @($m.Conflicts | Where-Object { $_.Kind -eq 'newer' }).Count | Should -Be 1
+        $m2 = Get-RefPairUpdates $a $b @('refs/remotes/origin') '' $true
+        $m2.Update | Should -Be 1
+        $m2.Rewind | Should -Be 1
+        $m3 = Get-RefPairUpdates $b $a @('refs/remotes/origin') ''   # 反過來就是正常前進
+        $m3.Update | Should -Be 1
+        @($m3.UpdateList)[0].Note | Should -Be 'forward'
     }
 }

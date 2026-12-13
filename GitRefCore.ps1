@@ -56,6 +56,51 @@ function Get-OriginUrl([string]$Repo) {
     return ([string]$u).Trim()
 }
 
+function ConvertTo-GitUrlKey([string]$Url) {
+    # 比對 origin 用：同一個遠端常有不同寫法（https／ssh／scp、結尾 .git、大小寫、帳號），
+    # 轉成同一把 key（host＋路徑，全小寫）。本機路徑則統一斜線與大小寫。
+    $u = ([string]$Url).Trim()
+    if (-not $u) { return '' }
+    $u = $u -replace '\\', '/'
+    if ($u -match '^[a-zA-Z][a-zA-Z0-9+.-]*://') {
+        if ($u -match '^file://(.*)$') {
+            $u = $matches[1] -replace '^/([a-zA-Z]:)', '$1'
+        } elseif ($u -match '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d+)?(/.*)?$') {
+            $u = $matches[1] + '/' + ([string]$matches[2]).TrimStart('/')
+        }
+    } elseif ($u -match '^(?:[^@/]+@)?([^/:]{2,}):(?!/)(.+)$') {
+        # scp 寫法 git@host:group/repo.git（host 至少 2 字元，避開 C:/ 這種磁碟機代號）
+        $u = $matches[1] + '/' + $matches[2].TrimStart('/')
+    }
+    $u = $u.TrimEnd('/')
+    if ($u.EndsWith('.git', [StringComparison]::OrdinalIgnoreCase)) { $u = $u.Substring(0, $u.Length - 4) }
+    return $u.TrimEnd('/').ToLowerInvariant()
+}
+
+function Test-SameGitUrl([string]$A, [string]$B) {
+    return ((ConvertTo-GitUrlKey $A) -ceq (ConvertTo-GitUrlKey $B))
+}
+
+function Get-ExistingObjects([string]$Repo, [string[]]$Ids) {
+    # 一次問 git 哪些物件存在（cat-file --batch-check），回傳 HashSet。
+    $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $list = @($Ids | Where-Object { $_ } | Select-Object -Unique)
+    if ($list.Count -eq 0) { return ,$set }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $out = $list | & git -C $Repo cat-file --batch-check 2>$null } finally { $ErrorActionPreference = $prev }
+    foreach ($line in @($out)) {
+        $f = ([string]$line) -split ' '
+        if ($f.Count -ge 2 -and $f[1] -ne 'missing') { [void]$set.Add($f[0]) }
+    }
+    return ,$set
+}
+
+function Test-IsAncestor([string]$Repo, [string]$Old, [string]$New) {
+    $r = Invoke-Git -Repo $Repo -GitArgs @('merge-base', '--is-ancestor', $Old, $New) -AllowFail
+    return ($r.Code -eq 0)
+}
+
 function Get-Refs([string]$Repo, [string[]]$Namespaces) {
     # 用 for-each-ref 讀取（同時支援 packed-refs 與 reftable）。
     $fmt = '--format=%(refname)%09%(objectname)%09%(symref)'
@@ -116,7 +161,15 @@ function Get-SubmoduleStatusList([string]$Repo) {
 function Get-RepoSummary([string]$Repo) {
     try {
         $root = Get-GitRoot $Repo
-        $branch = (Invoke-Git -Repo $root -GitArgs @('rev-parse','--abbrev-ref','HEAD') -AllowFail).Lines | Select-Object -First 1
+        # 分支：detached 或還沒有 commit 時，舊版會把 git 的錯誤訊息當成分支名顯示
+        $branch = ''
+        $sr = Invoke-Git -Repo $root -GitArgs @('symbolic-ref', '-q', '--short', 'HEAD') -AllowFail
+        if ($sr.Code -eq 0) { $branch = [string]($sr.Lines | Select-Object -First 1) }
+        $hr = Invoke-Git -Repo $root -GitArgs @('rev-parse', '-q', '--verify', '--short', 'HEAD') -AllowFail
+        $head = if ($hr.Code -eq 0) { [string]($hr.Lines | Select-Object -First 1) } else { '' }
+        if (-not $branch) { $branch = if ($head) { '(detached)' } else { '(還沒有 commit)' } }
+        $oc = Invoke-Git -Repo $root -GitArgs @('for-each-ref', '--format=x', 'refs/remotes/origin') -AllowFail
+        $originRefs = @($oc.Lines | Where-Object { $_ -eq 'x' }).Count
         $st = Invoke-Git -Repo $root -GitArgs @('status','--porcelain') -AllowFail
         $dirty = @($st.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
         $subTotal = 0; $subInit = 0
@@ -134,10 +187,10 @@ function Get-RepoSummary([string]$Repo) {
                 }
                 $subPaths = @()
             } else {
+                # 計數與 Web 的 Submodule 勾選清單用同一份（遞迴、含巢狀），畫面上的數字才對得起來。
+                # 舊版用「路徑沒有 /」判斷頂層，放在子資料夾的頂層 Submodule（如 Intel/FspBinPkg）會漏算。
                 $subPaths = @($subPaths)
-                foreach ($sp in $subPaths) {
-                    if ($sp.path -notmatch '[\\/]') { $subTotal++; if ($sp.initialized) { $subInit++ } }
-                }
+                foreach ($sp in $subPaths) { $subTotal++; if ($sp.initialized) { $subInit++ } }
             }
         }
         $commonDir = ''
@@ -146,6 +199,8 @@ function Get-RepoSummary([string]$Repo) {
             path = $root
             ok = $true
             branch = [string]$branch
+            head = $head
+            originRefs = $originRefs
             origin = [string](Get-OriginUrl $root)
             dirty = $dirty
             commonDir = $commonDir
@@ -165,6 +220,7 @@ function Get-RepoSummary([string]$Repo) {
 function Get-NormalizedRepoKey([string]$Repo) {
     $v = ([string]$Repo).Trim().Trim('"')
     $v = $v -replace '/', '\'   # C:/x 與 C:\x 同一顆 Repo
+    $v = $v -replace '(?<=.)[\\]{2,}', '\'   # 中間重複的斜線（保留 UNC 開頭的 \\）
     $v = $v -replace '[\\]+$', ''
     return $v.ToLowerInvariant()
 }
@@ -215,7 +271,14 @@ function Find-RefConflicts($Updates, $DstNamesSorted, [System.Collections.Generi
     # 找出「ref 同時要當檔案與資料夾」的 D/F 衝突：
     #   正向：目標 T 的某個上層路徑在目的端已存在為 ref。
     #   反向：目的端已有 T/xxx，表示 T 在目的端必須是目錄。
+    # Windows 的 loose ref 是檔案：大小寫不同也會撞（B 有 origin/Release 檔，就不能再建 origin/release/ 資料夾），
+    # 所以上層與子分支都用不分大小寫比對。
     $clean = @(); $conf = @()
+    $icSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in @($DstNamesSorted)) { [void]$icSet.Add([string]$n) }
+    $icSorted = New-Object string[] @($DstNamesSorted).Count
+    if ($icSorted.Length -gt 0) { [Array]::Copy([string[]]$DstNamesSorted, $icSorted, $icSorted.Length) }
+    [Array]::Sort($icSorted, [System.StringComparer]::OrdinalIgnoreCase)
     foreach ($u in @($Updates)) {
         $t = $u.To
         $bad = $null
@@ -223,18 +286,19 @@ function Find-RefConflicts($Updates, $DstNamesSorted, [System.Collections.Generi
         for ($i = $parts.Count - 1; $i -ge 1; $i--) {
             $anc = ($parts[0..($i - 1)] -join '/')
             if ($DstNameSet.Contains($anc)) { $bad = "目的端已有 ref 佔用上層路徑：$anc"; break }
+            if ($icSet.Contains($anc)) { $bad = "目的端已有只差大小寫的 ref 佔用上層路徑：$anc（Windows 限制）"; break }
         }
         if (-not $bad) {
             $prefix = $t + '/'
-            $idx = [Array]::BinarySearch($DstNamesSorted, $prefix, [System.StringComparer]::Ordinal)
+            $idx = [Array]::BinarySearch($icSorted, $prefix, [System.StringComparer]::OrdinalIgnoreCase)
             # PowerShell 運算子優先序：必須寫成 (-$idx) - 1；`-not $idx - 1` 會被解析成
             # (-not $idx) - 1 = -1，反向 D/F 檢查永遠查錯位置而漏判。
             if ($idx -lt 0) { $idx = (-$idx) - 1 }
-            if ($idx -lt $DstNamesSorted.Count -and $DstNamesSorted[$idx].StartsWith($prefix, [System.StringComparison]::Ordinal)) {
-                $bad = "目的端已有子分支：$($DstNamesSorted[$idx])"
+            if ($idx -lt $icSorted.Count -and $icSorted[$idx].StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $bad = "目的端已有子分支：$($icSorted[$idx])"
             }
         }
-        if ($bad) { $conf += [pscustomobject]@{ To = $t; Reason = $bad } } else { $clean += $u }
+        if ($bad) { $conf += [pscustomobject]@{ To = $t; Reason = $bad; Kind = 'conflict' } } else { $clean += $u }
     }
     return [pscustomobject]@{ Clean = @($clean); Conflicts = @($conf) }
 }
@@ -270,7 +334,7 @@ function Test-RefPrefixFormat([string]$Prefix) {
     return $p
 }
 
-function Get-RefPairUpdates($Src, $Dst, [string[]]$Namespaces, [string]$HeadsPrefix) {
+function Get-RefPairUpdates($Src, $Dst, [string[]]$Namespaces, [string]$HeadsPrefix, [bool]$Overwrite = $false) {
     # 只計算 A->B 需要的 ref 異動（含 D/F 衝突與大小寫衝突預檢），不做任何寫入。
     # HeadsPrefix：refs/heads/* 備份到目的端的命名空間；空白＝預設 refs/sync/source-heads。
     if ([string]::IsNullOrWhiteSpace($HeadsPrefix)) { $HeadsPrefix = 'refs/sync/source-heads' }
@@ -298,32 +362,65 @@ function Get-RefPairUpdates($Src, $Dst, [string[]]$Namespaces, [string]$HeadsPre
         if ($r.Name.StartsWith('refs/heads/')) {
             $to = $HeadsPrefix + '/' + $r.Name.Substring('refs/heads/'.Length)
         }
+        $oldId = $null
         if ($dstExact.ContainsKey($to)) {
             if ($dstExact[$to] -eq $r.ObjectId) { continue }
             $action = '更新'
+            $oldId = $dstExact[$to]
         } else {
             $action = '新增'
             # Windows 檔案系統無法同時容納僅大小寫不同的 Ref：目的端已有變體、
             # 或來源端本身重複時，一律略過並回報，避免互相覆蓋與永不收斂。
             if ($setIC.Contains($to)) {
-                $caseConf += [pscustomobject]@{ To = $to; Reason = '目的端已有僅大小寫不同的同名 Ref（Windows 限制，無法同時存在，略過）' }
+                $caseConf += [pscustomobject]@{ To = $to; Reason = '目的端已有僅大小寫不同的同名 Ref（Windows 限制，無法同時存在，略過）'; Kind = 'conflict' }
                 continue
             }
             if ($seenCase.Contains($to)) {
-                $caseConf += [pscustomobject]@{ To = $to; Reason = '來源端存在僅大小寫不同的重複 Ref，避免目的端互相覆蓋，只同步第一個' }
+                $caseConf += [pscustomobject]@{ To = $to; Reason = '來源端存在僅大小寫不同的重複 Ref，避免目的端互相覆蓋，只同步第一個'; Kind = 'conflict' }
                 continue
             }
             [void]$seenCase.Add($to)
         }
-        $updates += [pscustomobject]@{ From = $r.Name; To = $to; ObjectId = $r.ObjectId; Action = $action }
+        $updates += [pscustomobject]@{ From = $r.Name; To = $to; ObjectId = $r.ObjectId; Action = $action; OldId = $oldId; Note = '' }
+    }
+    # 「更新」要分清楚方向：B 的舊值是 A 新值的祖先才是前進；B 比較新（A 太久沒 Fetch）或兩邊分岔
+    # （有人 force push）時，照名稱強制覆蓋會把 B 倒退。預設略過並列出來，Overwrite 才以 A 為準。
+    $held = @()
+    $moved = @($updates | Where-Object { $_.Action -eq '更新' })
+    if ($moved.Count -gt 0) {
+        $inA = Get-ExistingObjects $Src @($moved | ForEach-Object { $_.OldId })
+        $askB = @()
+        foreach ($u in $moved) {
+            if ($inA.Contains($u.OldId)) {
+                if (Test-IsAncestor $Src $u.OldId $u.ObjectId) { $u.Note = 'forward' }
+                elseif (Test-IsAncestor $Src $u.ObjectId $u.OldId) { $u.Note = 'newer' }
+                else { $u.Note = 'diverged' }
+            } else { $askB += $u }   # B 有 A 沒有的 commit：到 B 看它是否已包含 A 的新值
+        }
+        if ($askB.Count -gt 0) {
+            $inB = Get-ExistingObjects $Dst @($askB | ForEach-Object { $_.ObjectId })
+            foreach ($u in $askB) {
+                if ($inB.Contains($u.ObjectId) -and (Test-IsAncestor $Dst $u.ObjectId $u.OldId)) { $u.Note = 'newer' } else { $u.Note = 'diverged' }
+            }
+        }
+        if (-not $Overwrite) {
+            $keep = @()
+            foreach ($u in $updates) {
+                if ($u.Note -eq 'newer') { $held += [pscustomobject]@{ To = $u.To; Reason = 'B 的版本比 A 新（A 可能比較久沒 Fetch），不倒退'; Kind = 'newer' } }
+                elseif ($u.Note -eq 'diverged') { $held += [pscustomobject]@{ To = $u.To; Reason = '兩邊分岔（可能有人 force push），略過'; Kind = 'diverged' } }
+                else { $keep += $u }
+            }
+            $updates = $keep
+        }
     }
     $rc = Find-RefConflicts $updates $sorted $set
-    $clean = @($rc.Clean | ForEach-Object { @{ From = $_.From; To = $_.To; ObjectId = $_.ObjectId; Action = $_.Action } })
+    $clean = @($rc.Clean | ForEach-Object { @{ From = $_.From; To = $_.To; ObjectId = $_.ObjectId; Action = $_.Action; OldId = $_.OldId; Note = $_.Note } })
     return [pscustomobject]@{
         UpdateList = $clean
         Add        = @($clean | Where-Object { $_.Action -eq '新增' }).Count
         Update     = @($clean | Where-Object { $_.Action -eq '更新' }).Count
-        Conflicts  = @($rc.Conflicts) + @($caseConf)
+        Rewind     = @($clean | Where-Object { $_.Note -eq 'newer' -or $_.Note -eq 'diverged' }).Count
+        Conflicts  = @($rc.Conflicts) + @($caseConf) + @($held)
     }
 }
 
@@ -355,7 +452,7 @@ function Invoke-RefPairSync($Src, $Dst, $Updates, [scriptblock]$OnLog) {
 }
 
 function New-SyncPlan($Src, $Dst, $Options, [scriptblock]$OnLog) {
-    # Options: @{ IncludeOrigin=$bool; IncludeHeads=$bool; Recurse=$bool; HeadsPrefix=$string（空白＝預設） }
+    # Options: @{ IncludeOrigin=$bool; IncludeHeads=$bool; Recurse=$bool; HeadsPrefix=$string（空白＝預設）; Overwrite=$bool（B 較新／分岔也以 A 為準） }
     $headsPrefix = [string]$Options.HeadsPrefix
     $fatal = $null
     $rootA = try { Get-GitRoot $Src } catch { $fatal = "A：$($_.Exception.Message)" }
@@ -372,12 +469,12 @@ function New-SyncPlan($Src, $Dst, $Options, [scriptblock]$OnLog) {
     }
     $urlA = Get-OriginUrl $rootA
     $urlB = Get-OriginUrl $rootB
-    $mismatch = ($Options.IncludeOrigin -and ($urlA -ne $urlB))
+    $mismatch = ($Options.IncludeOrigin -and -not (Test-SameGitUrl $urlA $urlB))
     $entries = @()
     $skipped = @()
     $planLog = if ($OnLog) { [scriptblock]::Create('param($m) & $OnLog $m') } else { $null }
 
-    $m = Get-RefPairUpdates $rootA $rootB $namespaces $headsPrefix
+    $m = Get-RefPairUpdates $rootA $rootB $namespaces $headsPrefix ([bool]$Options.Overwrite)
     $entries += [pscustomobject]@{ Label = '主 Repo'; Src = $rootA; Dst = $rootB; UpdateList = $m.UpdateList; Add = $m.Add; Update = $m.Update; Conflicts = @($m.Conflicts) }
     if ($OnLog) { & $OnLog ("主 Repo：新增 {0}、更新 {1}、衝突略過 {2}" -f $m.Add, $m.Update, @($m.Conflicts).Count) }
 
@@ -397,9 +494,9 @@ function New-SyncPlan($Src, $Dst, $Options, [scriptblock]$OnLog) {
             $subB = Join-Path $rootB $bMap[$key]
             $ua = Get-OriginUrl $subA
             $ub = Get-OriginUrl $subB
-            if ($ua -ne $ub) { $skipped += [pscustomobject]@{ Path = $p; Reason = "兩邊 origin URL 不同（$ua / $ub），避免誤覆蓋" }; continue }
+            if (-not (Test-SameGitUrl $ua $ub)) { $skipped += [pscustomobject]@{ Path = $p; Reason = "兩邊 origin URL 不同（$ua / $ub），避免誤覆蓋" }; continue }
             if ((Get-CommonDir $subA) -eq (Get-CommonDir $subB)) { $skipped += [pscustomobject]@{ Path = $p; Reason = '兩邊共用同一個 Submodule Repo，不需同步' }; continue }
-            $sm = Get-RefPairUpdates $subA $subB $namespaces $headsPrefix
+            $sm = Get-RefPairUpdates $subA $subB $namespaces $headsPrefix ([bool]$Options.Overwrite)
             $entries += [pscustomobject]@{ Label = "Submodule: $p"; Src = $subA; Dst = $subB; UpdateList = $sm.UpdateList; Add = $sm.Add; Update = $sm.Update; Conflicts = @($sm.Conflicts) }
             if ($OnLog) { & $OnLog ("[$p] 新增 {0}、更新 {1}、衝突略過 {2}" -f $sm.Add, $sm.Update, @($sm.Conflicts).Count) }
         }
@@ -442,7 +539,12 @@ function Test-WorktreeRequest($Source, $Parent, $FolderName, $Branch, $StartingP
         $items += [pscustomobject]@{ Check = '來源 Repo 有效'; Ok = $false; Msg = $_.Exception.Message }
         return [pscustomobject]@{ Items = $items; Target = $null; AllOk = $false; Warnings = @() }
     }
-    if ([string]::IsNullOrWhiteSpace($FolderName)) { $FolderName = (Split-Path $root -Leaf) + '-worktree' }
+    if ([string]::IsNullOrWhiteSpace($FolderName)) {
+        # 預設「來源-分支名」：舊版固定「來源-worktree」，第二次建立就撞名
+        $bn = ([string]$Branch).Trim() -replace '[\\/:*?"<>|\s]+', '-'
+        $bn = $bn.Trim('-', '.')
+        $FolderName = (Split-Path $root -Leaf) + '-' + $(if ($bn) { $bn } else { 'worktree' })
+    }
     $nameBad = ($FolderName -eq '.' -or $FolderName -eq '..' -or $FolderName -match '[\\/:*?"<>|]' -or $FolderName.TrimEnd(' ', '.') -ne $FolderName)
     if ($nameBad) {
         $ok = $false
@@ -479,16 +581,36 @@ function Test-WorktreeRequest($Source, $Parent, $FolderName, $Branch, $StartingP
         if ($r.Code -ne 0) { $ok = $false }
         $items += [pscustomobject]@{ Check = 'Branch 名稱格式'; Ok = ($r.Code -eq 0); Msg = $(if ($r.Code -eq 0) { $Branch } else { '名稱不合法' }) }
         if ($r.Code -eq 0) {
-            $e = Invoke-Git -Repo $root -GitArgs @('show-ref','--verify','--quiet', ('refs/heads/' + $Branch)) -AllowFail
-            if ($e.Code -eq 0) {
+            # 除了完全同名，還要擋 Windows 上會撞檔的情況：只差大小寫、上層或下層已是分支
+            $heads = @(Get-Refs $root @('refs/heads') | ForEach-Object { $_.Name.Substring('refs/heads/'.Length) })
+            $why = $null
+            if ($heads -ccontains $Branch) { $why = "Branch 已存在：$Branch" }
+            else {
+                $hit = @($heads | Where-Object { $_ -ieq $Branch } | Select-Object -First 1)
+                if ($hit.Count) { $why = "已有只差大小寫的 Branch：$($hit[0])（Windows 不能同時存在）" }
+                else {
+                    $hit = @($heads | Where-Object { $Branch.StartsWith($_ + '/', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+                    if ($hit.Count) { $why = "已有 Branch $($hit[0])，不能再建它底下的 $Branch" }
+                    else {
+                        $hit = @($heads | Where-Object { $_.StartsWith($Branch + '/', [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+                        if ($hit.Count) { $why = "已有 Branch $($hit[0])，不能再建同名的上層 $Branch" }
+                    }
+                }
+            }
+            if ($why) {
                 $ok = $false
-                $items += [pscustomobject]@{ Check = 'Branch 未重複'; Ok = $false; Msg = "Branch 已存在：$Branch" }
+                $items += [pscustomobject]@{ Check = 'Branch 未重複'; Ok = $false; Msg = $why }
             } else {
                 $items += [pscustomobject]@{ Check = 'Branch 未重複'; Ok = $true; Msg = '可使用' }
             }
         }
     }
     if ([string]::IsNullOrWhiteSpace($StartingPoint)) { $StartingPoint = 'HEAD' }
+    $StartingPoint = $StartingPoint.Trim()
+    if ($StartingPoint.StartsWith('-')) {
+        $items += [pscustomobject]@{ Check = '起始 Ref'; Ok = $false; Msg = "不能以 - 開頭：$StartingPoint" }
+        return [pscustomobject]@{ Items = $items; Target = $target; AllOk = $false; Warnings = @(); Source = $root }
+    }
     $sp = Invoke-Git -Repo $root -GitArgs @('rev-parse','--verify','--quiet', ($StartingPoint + '^{commit}')) -AllowFail
     if ($sp.Code -ne 0) {
         $ok = $false
@@ -505,7 +627,9 @@ function Test-WorktreeRequest($Source, $Parent, $FolderName, $Branch, $StartingP
 }
 
 function Browse-Filesystem([string]$Path, [switch]$Scan, [int]$Depth, [int]$Limit) {
+    # 掃描 Git Repo 時略過這些大資料夾；一般瀏覽只藏系統資料夾（舊版連 Build、Conf 都藏，底下的 Repo 選不到）
     $skipped = @('$RECYCLE.BIN','System Volume Information','Windows','Program Files','Program Files (x86)','ProgramData','node_modules','.git','Build','Conf','AppData')
+    $hidden = @('$RECYCLE.BIN','System Volume Information')
     if ($Scan) {
         # 用 List 與一般迴圈：不可在内部 scriptblock 用 $found +=（作用域會複製，且 @() 加單筆會退化為純量）。
         $found = New-Object 'System.Collections.Generic.List[object]'
@@ -534,7 +658,7 @@ function Browse-Filesystem([string]$Path, [switch]$Scan, [int]$Depth, [int]$Limi
     $items = @()
     $trunc = $false
     $kids = @(Get-ChildItem -LiteralPath $full -Directory -Force -ErrorAction SilentlyContinue)
-    $show = @($kids | Where-Object { $skipped -notcontains $_.Name })
+    $show = @($kids | Where-Object { $hidden -notcontains $_.Name })
     foreach ($d in @($show | Select-Object -First 500)) {
         $items += [pscustomobject]@{
             name   = $d.Name

@@ -10,6 +10,7 @@
 # 子行程模式（主程序自動派用，不啟監聽）：
 #   -ValidateOnce -InFile <req.json> -OutFile <res.json>   跑一次 Repo 驗證
 #   -SubInitOnce  -InFile <req.json> -OutFile <res.json>   跑一次 Submodule 從 A 初始化
+#   -JobOnce      -InFile <req.json> -OutDir <資料夾>       跑一個背景工作（預覽／同步／Fetch／Worktree）
 
 param(
     [int]$Port = 8756,
@@ -19,14 +20,21 @@ param(
     [string]$HubOrigin,
     [switch]$ValidateOnce,
     [switch]$SubInitOnce,
+    [switch]$JobOnce,
     [string]$InFile,
-    [string]$OutFile
+    [string]$OutFile,
+    [string]$OutDir
 )
 $script:PortExplicit = $PSBoundParameters.ContainsKey('Port')
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'GitRefCore.ps1')
 Assert-Git
+# 背景執行沒有人能輸入帳密：git 一律不跳提示，Fetch 遇到要登入就直接失敗（舊版會等輸入，整個服務卡住）
+$env:GIT_TERMINAL_PROMPT = '0'
+$env:GCM_INTERACTIVE = 'never'
+$script:PsExe = try { (Get-Process -Id $PID).Path } catch { $null }
+if (-not $script:PsExe) { $script:PsExe = 'powershell.exe' }
 
 # ---------------- 驗證／初始化結果（路由與子行程共用，僅依賴 GitRefCore） ----------------
 
@@ -53,7 +61,7 @@ function Get-ValidateResult([pscustomobject]$b, [scriptblock]$Fetcher) {
                 $cb = if ($d.PSObject.Properties['commonDir'] -and [string]$d.commonDir) { [string]$d.commonDir } else { [string](Get-CommonDir $d.path) }
                 $same = ($ca -eq $cb)
             } catch { $errs += "CommonDir 檢查失敗（$dd）：$($_.Exception.Message)" }
-            $match = ($s.origin -eq $d.origin)
+            $match = (Test-SameGitUrl $s.origin $d.origin)   # https／ssh、結尾 .git、大小寫不同都算同一個
         }
         $dstResults += [pscustomobject]@{ summary = $d; sameCommonDir = $same; originMatch = $match }
     }
@@ -105,7 +113,6 @@ function Get-SubInitResult([pscustomobject]$b) {
         if (-not $src -or -not $dst -or -not $rel) { return [pscustomobject]@{ ok = $false; message = '缺少 src / dst / path' } }
         $relN = ($rel -replace '\\', '/').Trim('/')
         if ($relN -match '(^|/)\.\.(/|$)' -or $relN -match '[a-zA-Z]:') { return [pscustomobject]@{ ok = $false; message = "路徑不合法：$rel" } }
-        $env:GIT_TERMINAL_PROMPT = '0'   # 任何情況下都不等待憑證輸入
         $rootA = $null; $rootB = $null
         try { $rootA = Get-GitRoot $src } catch { return [pscustomobject]@{ ok = $false; message = "A：$($_.Exception.Message)" } }
         try { $rootB = Get-GitRoot $dst } catch { return [pscustomobject]@{ ok = $false; message = "B：$($_.Exception.Message)" } }
@@ -148,6 +155,32 @@ function Get-SubInitResult([pscustomobject]$b) {
         if ($r2.Code -ne 0) {
             return [pscustomobject]@{ ok = $false; message = "已複製內容，但註冊 URL 寫入失敗（exit $($r2.Code)），請手動執行 git submodule init" }
         }
+        # 讓這顆 Submodule 跟 B 自己 Fetch 的結果一樣：origin 改回 .gitmodules 的 URL（A 那顆另設的話跟 A 一致），
+        # origin/* 換成 A 那顆的 origin/*。舊版讓 origin 一直指著 A 的本機資料夾，之後每次同步都被當成「origin 不同」而略過。
+        $subA = Join-Path $rootA $relN
+        $subB = Join-Path $rootB $relN
+        $note = ''
+        [void](Invoke-Git -Repo $rootB -GitArgs @('submodule', 'sync', '--', $relN) -AllowFail)
+        $urlA = Get-OriginUrl $subA
+        if ($urlA -and -not (Test-SameGitUrl $urlA (Get-OriginUrl $subB))) {
+            [void](Invoke-Git -Repo $subB -GitArgs @('remote', 'set-url', 'origin', $urlA) -AllowFail)
+        }
+        $fa = Invoke-Git -Repo $subB -GitArgs @('-c', 'protocol.file.allow=always', 'fetch', '--no-tags', '--no-recurse-submodules', $subA,
+            '+refs/remotes/origin/*:refs/remotes/origin/*', '^refs/remotes/origin/HEAD') -AllowFail
+        if ($fa.Code -eq 0) {
+            # 剛才從 A 本地分支複製來、但 A 的 origin 沒有的 origin/xxx 是這次操作產生的假追蹤分支，清掉
+            $aNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($x in @(Get-Refs $subA @('refs/remotes/origin'))) { [void]$aNames.Add($x.Name) }
+            $bRefs = @(Get-Refs $subB @('refs/remotes/origin'))
+            foreach ($x in $bRefs) {
+                if (-not $x.Symbolic -and -not $aNames.Contains($x.Name)) { [void](Invoke-Git -Repo $subB -GitArgs @('update-ref', '-d', $x.Name) -AllowFail) }
+            }
+            foreach ($x in $bRefs) {
+                if ($x.Symbolic -and -not $aNames.Contains([string]$x.Symbolic)) { [void](Invoke-Git -Repo $subB -GitArgs @('update-ref', '--no-deref', '-d', $x.Name) -AllowFail) }
+            }
+        } else {
+            $note = '；origin/* 沒能從 A 複製，之後請對這顆 Fetch 一次'
+        }
         # 最終確認：該 path 的狀態旗標不應再是 '-'
         $st2 = Invoke-Git -Repo $rootB -GitArgs @('submodule', 'status', '--', $relN) -AllowFail
         foreach ($line in @($st2.Lines)) {
@@ -155,13 +188,313 @@ function Get-SubInitResult([pscustomobject]$b) {
                 return [pscustomobject]@{ ok = $false; message = "初始化後 $relN 仍偵測為未初始化，請重新驗證或手動檢查" }
             }
         }
-        return [pscustomobject]@{ ok = $true; message = "已在 B 從 A 初始化 $relN（此 Submodule 的 origin 目前指向 A 的本機路徑，需要時可自行改回）" }
+        return [pscustomobject]@{ ok = $true; message = "已在 B 從 A 初始化 $relN（origin 維持原本的遠端$note）" }
     } catch {
         return [pscustomobject]@{ ok = $false; message = "初始化異常：$($_.Exception.Message)" }
     }
 }
 
-# ---- 子行程模式：跑一次、結果寫檔後結束（驗證與初始化都是短命行程，不占主迴圈） ----
+# ---------------- 背景工作子行程（預覽／同步／Fetch／Worktree） ----------------
+# 舊版把每個步驟放在主迴圈裡同步執行：一步跑多久服務就停多久，Fetch 遇到要帳密時整個服務卡死。
+# 現在每個工作開一個短命子行程：log 逐行附加到 log.txt、進度寫 progress.json、結果寫 result.json，
+# 主迴圈只負責讀檔回報；要停就把子行程整棵結束。
+
+function Write-JsonFile([string]$Path, $Obj, [int]$Depth = 12) {
+    $tmp = "$Path.tmp"
+    [System.IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Obj -Depth $Depth -Compress), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function New-ChildIo([string]$Dir) {
+    return [pscustomobject]@{ Dir = $Dir; LogFile = (Join-Path $Dir 'log.txt'); Done = 0; Total = 0; Phase = ''; Enc = (New-Object System.Text.UTF8Encoding($false)) }
+}
+
+function Write-ChildLog($io, [string]$Msg) {
+    if ([string]::IsNullOrWhiteSpace($Msg)) { return }
+    $t = (Get-Date).ToString('HH:mm:ss')
+    $lines = @(([string]$Msg) -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { "[$t] $_" })
+    if ($lines.Count -eq 0) { return }
+    [System.IO.File]::AppendAllText($io.LogFile, (($lines -join "`n") + "`n"), $io.Enc)
+}
+
+function Write-ChildProgress($io, [string]$Phase) {
+    if ($PSBoundParameters.ContainsKey('Phase')) { $io.Phase = $Phase }
+    try { Write-JsonFile (Join-Path $io.Dir 'progress.json') ([ordered]@{ done = [int]$io.Done; total = [int]$io.Total; phase = [string]$io.Phase }) } catch { }
+}
+
+function Get-UpdateChanges($Entry, [int]$Max = 100) {
+    # 給畫面的明細：每個 Repo 最多 $Max 筆（完整清單留在 plan.json）
+    $list = @($Entry.UpdateList)
+    $out = @($list | Select-Object -First $Max | ForEach-Object {
+        [ordered]@{ to = [string]$_.To; action = [string]$_.Action; old = [string]$_.OldId; new = [string]$_.ObjectId; note = [string]$_.Note }
+    })
+    return [ordered]@{ items = $out; more = [Math]::Max(0, $list.Count - $Max) }
+}
+
+function Invoke-PreviewChild($b, $io) {
+    $src = [string]$b.src
+    $dstArr = @($b.dstList | ForEach-Object { [string]$_ })
+    $includeOrigin = [bool]$b.includeOrigin
+    $includeHeads = [bool]$b.includeHeads
+    $headsPrefix = [string]$b.headsPrefix
+    $recurse = [bool]$b.recurse
+    $overwrite = [bool]$b.overwrite
+    $hasSubFilter = [bool]$b.hasSubFilter
+    $subSet = @{}
+    foreach ($q in @($b.submodules)) { if (-not [string]::IsNullOrWhiteSpace([string]$q)) { $subSet[([string]$q).ToLowerInvariant()] = $true } }
+    $hp = if ($headsPrefix) { $headsPrefix } else { 'refs/sync/source-heads' }
+    Write-ChildLog $io ("預覽：{0} → {1} 個目的 Repo（origin={2}、本地分支備份={3}{4}、Submodule={5}{6}{7}）" -f $src, $dstArr.Count, $includeOrigin, $includeHeads,
+        $(if ($includeHeads) { "→$hp" } else { '' }), $recurse, $(if ($hasSubFilter) { "，勾選 $($subSet.Count) 個" } else { '' }), $(if ($overwrite) { '，B 較新／分岔也以 A 為準' } else { '' }))
+    $rootA = try { Get-GitRoot $src } catch { throw "A：$($_.Exception.Message)" }
+    $namespaces = @()
+    if ($includeOrigin) { $namespaces += 'refs/remotes/origin' }
+    if ($includeHeads) { $namespaces += 'refs/heads' }
+    if ($namespaces.Count -eq 0) { throw '沒有選擇要同步的 Ref 類型（origin 分支或本地分支備份至少選一個）。' }
+    $urlA = Get-OriginUrl $rootA
+    $commonA = Get-CommonDir $rootA
+    $subsA = @()
+    if ($recurse) {
+        $subsA = @(Get-InitializedSubmodulePaths $rootA)
+        Write-ChildLog $io "A 已初始化 Submodule：$($subsA.Count) 個"
+    }
+    # 先列出全部要比對的 Repo 配對，才知道總步數
+    $perDst = @()
+    $pairs = @()
+    for ($di = 0; $di -lt $dstArr.Count; $di++) {
+        $dRaw = $dstArr[$di]
+        $pd = [ordered]@{ Dst = $dRaw; RootB = $null; Fatal = $null; OriginMismatch = $false; OriginA = $urlA; OriginB = $null; Entries = @(); Skipped = @() }
+        $perDst += $pd
+        $tag = "[B$($di + 1)]"
+        $rootB = $null
+        try { $rootB = Get-GitRoot $dRaw } catch { $pd.Fatal = $_.Exception.Message; Write-ChildLog $io "$tag 無法讀取目的 Repo：$($pd.Fatal)"; continue }
+        if ($commonA -eq (Get-CommonDir $rootB)) { $pd.Fatal = 'A 與 B 共用同一個 Git Repository（Worktree），不需同步 Ref。'; Write-ChildLog $io "$tag $($pd.Fatal)"; continue }
+        $urlB = Get-OriginUrl $rootB
+        $pd.RootB = $rootB; $pd.OriginB = $urlB
+        $pd.OriginMismatch = ($includeOrigin -and -not (Test-SameGitUrl $urlA $urlB))
+        if ($pd.OriginMismatch) { Write-ChildLog $io "$tag 兩邊 origin 不同（A：$urlA ／ B：$urlB），預設不執行" }
+        $pairs += [pscustomobject]@{ Di = $di; Label = '主 Repo'; SubA = $rootA; SubB = $rootB }
+        if (-not $recurse) { continue }
+        $subsB = @(Get-InitializedSubmodulePaths $rootB)
+        $bMap = @{}
+        foreach ($q in $subsB) { $bMap[$q.ToLowerInvariant()] = $q }
+        $aSet = @{}
+        foreach ($q in $subsA) { $aSet[$q.ToLowerInvariant()] = $true }
+        foreach ($p in $subsA) {
+            if ($p -like '*/.git/modules/*') { continue }
+            $key = $p.ToLowerInvariant()
+            if ($hasSubFilter -and -not $subSet.ContainsKey($key)) { $pd.Skipped += [ordered]@{ Path = $p; Reason = '沒有勾選' }; continue }
+            if (-not $bMap.ContainsKey($key)) { $pd.Skipped += [ordered]@{ Path = $p; Reason = 'B 還沒初始化這個 Submodule' }; continue }
+            $sa = Join-Path $rootA $p
+            $sb = Join-Path $rootB $bMap[$key]
+            $ua = Get-OriginUrl $sa
+            $ub = Get-OriginUrl $sb
+            if (-not (Test-SameGitUrl $ua $ub)) { $pd.Skipped += [ordered]@{ Path = $p; Reason = "兩邊 origin 不同（$ua ／ $ub），避免誤覆蓋" }; continue }
+            if ((Get-CommonDir $sa) -eq (Get-CommonDir $sb)) { $pd.Skipped += [ordered]@{ Path = $p; Reason = '兩邊共用同一個 Submodule Repository，不需同步' }; continue }
+            $pairs += [pscustomobject]@{ Di = $di; Label = "Submodule: $p"; SubA = $sa; SubB = $sb }
+        }
+        foreach ($q in $subsB) {
+            if ($q -like '*/.git/modules/*') { continue }
+            if ($hasSubFilter -and -not $subSet.ContainsKey($q.ToLowerInvariant())) { continue }
+            if (-not $aSet.ContainsKey($q.ToLowerInvariant())) { $pd.Skipped += [ordered]@{ Path = $q; Reason = 'A 沒有這個 Submodule（只供參考）' } }
+        }
+    }
+    $io.Total = $pairs.Count
+    Write-ChildProgress $io '計算差異'
+    foreach ($pr in $pairs) {
+        $m = Get-RefPairUpdates $pr.SubA $pr.SubB $namespaces $headsPrefix $overwrite
+        $perDst[$pr.Di].Entries += [ordered]@{ Label = $pr.Label; Src = $pr.SubA; Dst = $pr.SubB; UpdateList = @($m.UpdateList); Add = $m.Add; Update = $m.Update; Rewind = $m.Rewind; Conflicts = @($m.Conflicts) }
+        $nc = @($m.Conflicts).Count
+        Write-ChildLog $io ("[B{0}] {1}：新增 {2}、更新 {3}{4}{5}" -f ($pr.Di + 1), $pr.Label, $m.Add, $m.Update,
+            $(if ($m.Rewind) { "（含以 A 為準覆蓋 $($m.Rewind)）" } else { '' }), $(if ($nc) { "、略過 $nc" } else { '' }))
+        $io.Done++
+        Write-ChildProgress $io
+    }
+    # 完整 plan（含每筆 ref）給套用用；畫面只拿摘要
+    Write-JsonFile (Join-Path $io.Dir 'plan.json') ([ordered]@{ Src = $rootA; Namespaces = $namespaces; HeadsPrefix = $hp; PerDst = $perDst }) 14
+    $gAdd = 0; $gUpd = 0; $gConf = 0; $gNewer = 0; $gDiv = 0; $gRew = 0
+    $perJson = @()
+    foreach ($pd in $perDst) {
+        $tAdd = 0; $tUpd = 0; $tConf = 0; $tNewer = 0; $tDiv = 0; $tRew = 0
+        $ents = @()
+        foreach ($e in @($pd.Entries)) {
+            $cs = @($e.Conflicts)
+            $nNew = @($cs | Where-Object { $_.Kind -eq 'newer' }).Count
+            $nDiv = @($cs | Where-Object { $_.Kind -eq 'diverged' }).Count
+            $tAdd += $e.Add; $tUpd += $e.Update; $tConf += $cs.Count; $tNewer += $nNew; $tDiv += $nDiv; $tRew += [int]$e.Rewind
+            $ents += [ordered]@{
+                label = $e.Label; add = [int]$e.Add; update = [int]$e.Update; rewind = [int]$e.Rewind
+                skipped = $cs.Count; newer = $nNew; diverged = $nDiv
+                conflicts = @($cs | Select-Object -First 50 | ForEach-Object { [ordered]@{ to = [string]$_.To; reason = [string]$_.Reason; kind = [string]$_.Kind } })
+                changes = (Get-UpdateChanges $e 100)
+            }
+        }
+        if (-not $pd.Fatal -and -not $pd.OriginMismatch) { $gAdd += $tAdd; $gUpd += $tUpd; $gConf += $tConf; $gNewer += $tNewer; $gDiv += $tDiv; $gRew += $tRew }
+        $perJson += [ordered]@{
+            dst = $pd.Dst; root = $pd.RootB; fatal = $pd.Fatal
+            originMismatch = [bool]$pd.OriginMismatch; originA = $pd.OriginA; originB = $pd.OriginB
+            totalAdd = $tAdd; totalUpdate = $tUpd; totalConflict = $tConf; totalNewer = $tNewer; totalDiverged = $tDiv; totalRewind = $tRew
+            entries = $ents
+            skipped = @($pd.Skipped | ForEach-Object { "$($_.Path)：$($_.Reason)" })
+        }
+    }
+    Write-ChildLog $io ("預覽完成：{0} 個目的 Repo，新增 {1}、更新 {2}、略過 {3}（origin 不同的目的 Repo 不算在內）" -f $dstArr.Count, $gAdd, $gUpd, $gConf)
+    return [ordered]@{
+        perDst = $perJson
+        totalAdd = $gAdd; totalUpdate = $gUpd; totalConflict = $gConf; totalNewer = $gNewer; totalDiverged = $gDiv; totalRewind = $gRew
+        mismatchCount = @($perDst | Where-Object { $_.OriginMismatch -and -not $_.Fatal }).Count
+    }
+}
+
+function Invoke-ApplyChild($b, $io) {
+    $plan = [System.IO.File]::ReadAllText([string]$b.planFile) | ConvertFrom-Json
+    $force = [bool]$b.forceOrigin
+    $run = @(); $skippedDst = @()
+    foreach ($pd in @($plan.PerDst)) {
+        if ($pd.Fatal) { continue }
+        if ($pd.OriginMismatch -and -not $force) { $skippedDst += [string]$pd.Dst; Write-ChildLog $io "略過 $($pd.Dst)：origin 與 A 不同（沒有打開「origin 不同也執行」）"; continue }
+        $run += $pd
+    }
+    # 1) 預覽之後兩邊有沒有變：A 動了會套到跟預覽不一樣的內容；B 動了可能被倒退。有變就停，請重新預覽。
+    Write-ChildProgress $io '確認預覽仍有效'
+    $stale = @()
+    $cache = @{}
+    $nsB = @('refs/remotes/origin', [string]$plan.HeadsPrefix)
+    foreach ($pd in $run) {
+        foreach ($e in @($pd.Entries)) {
+            if (@($e.UpdateList).Count -eq 0) { continue }
+            $ka = 'A|' + $e.Src
+            if (-not $cache.ContainsKey($ka)) {
+                $d = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
+                foreach ($r in @(Get-Refs $e.Src @($plan.Namespaces))) { $d[$r.Name] = $r.ObjectId }
+                $cache[$ka] = $d
+            }
+            $kb = 'B|' + $e.Dst
+            if (-not $cache.ContainsKey($kb)) {
+                $d = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
+                foreach ($r in @(Get-Refs $e.Dst $nsB)) { $d[$r.Name] = $r.ObjectId }
+                $cache[$kb] = $d
+            }
+            $da = $cache[$ka]; $db = $cache[$kb]
+            foreach ($u in @($e.UpdateList)) {
+                $nowA = $null; [void]$da.TryGetValue([string]$u.From, [ref]$nowA)
+                if ($nowA -ne [string]$u.ObjectId) { $stale += "A $($e.Label)：$($u.From)"; continue }
+                $nowB = $null; [void]$db.TryGetValue([string]$u.To, [ref]$nowB)
+                if ([string]$nowB -ne [string]$u.OldId) { $stale += "B $($e.Label)：$($u.To)" }
+            }
+        }
+    }
+    if ($stale.Count -gt 0) {
+        Write-ChildLog $io "預覽之後 Repo 有變動（$($stale.Count) 個 ref），這次不套用，請重新預覽："
+        foreach ($x in ($stale | Select-Object -First 20)) { Write-ChildLog $io "  $x" }
+        return [ordered]@{ stale = $true; staleCount = $stale.Count; applied = 0; failed = @(); skippedDsts = $skippedDst }
+    }
+    # 2) 套用
+    $todo = @()
+    foreach ($pd in $run) { foreach ($e in @($pd.Entries)) { if (@($e.UpdateList).Count -gt 0) { $todo += [pscustomobject]@{ Dst = $pd.Dst; Entry = $e } } } }
+    $io.Total = $todo.Count
+    Write-ChildProgress $io '套用'
+    Write-ChildLog $io "開始套用：$($todo.Count) 個 Repo（目的 Repo $($run.Count) 個）"
+    $applied = 0; $failed = @()
+    foreach ($t in $todo) {
+        $e = $t.Entry
+        $tag = "[$($t.Dst) / $($e.Label)]"
+        $n = @($e.UpdateList).Count
+        Write-ChildLog $io "━━ $tag 同步 $n 個 Ref"
+        $res = Invoke-RefPairSync -Src $e.Src -Dst $e.Dst -Updates @($e.UpdateList) -OnLog { param($m) Write-ChildLog $io $m }
+        $applied += $res.Applied
+        foreach ($f in @($res.Failed)) { $failed += "$tag $f" }
+        Write-ChildLog $io "$tag 完成 $($res.Applied) 筆$(if (@($res.Failed).Count) { "，失敗 $(@($res.Failed).Count) 筆" })"
+        $io.Done++
+        Write-ChildProgress $io
+    }
+    $conf = @()
+    foreach ($pd in $run) { foreach ($e in @($pd.Entries)) { foreach ($c in @($e.Conflicts)) { $conf += "[$($pd.Dst)] $($e.Label)：$($c.To)（$($c.Reason)）" } } }
+    $skippedSubs = @()
+    foreach ($pd in $run) { foreach ($s in @($pd.Skipped)) { $skippedSubs += "[$($pd.Dst)] $($s.Path)：$($s.Reason)" } }
+    Write-ChildLog $io "全部完成：套用 $applied 筆，失敗 $($failed.Count) 筆，略過 $($conf.Count) 筆"
+    return [ordered]@{ applied = $applied; failed = $failed; conflictSkipped = $conf.Count; conflicts = @($conf | Select-Object -First 200); skippedSubmodules = $skippedSubs; skippedDsts = $skippedDst }
+}
+
+function Invoke-FetchChild($b, $io) {
+    $rootA = Get-GitRoot ([string]$b.repoA)
+    $rootB = $null; $sameRepo = $false
+    if (-not [string]::IsNullOrWhiteSpace([string]$b.repoB)) {
+        $rootB = Get-GitRoot ([string]$b.repoB)
+        if ((Get-CommonDir $rootA) -eq (Get-CommonDir $rootB)) {
+            $sameRepo = $true
+            Write-ChildLog $io "B 和 A 是同一個 Git Repository（Worktree），只 Fetch 一次"
+            $rootB = $null
+        }
+    }
+    $recurse = [bool]$b.recurse; $prune = [bool]$b.prune
+    $targets = @(Get-FetchTargets $rootA $recurse | ForEach-Object { [pscustomobject]@{ Label = "A / $($_.Label)"; Path = $_.Path } })
+    if ($rootB) { $targets += @(Get-FetchTargets $rootB $recurse | ForEach-Object { [pscustomobject]@{ Label = "B / $($_.Label)"; Path = $_.Path } }) }
+    $io.Total = $targets.Count
+    Write-ChildProgress $io 'Fetch'
+    Write-ChildLog $io "Fetch 開始：共 $($targets.Count) 個 Repo（prune=$prune）"
+    $failed = @()
+    foreach ($t in $targets) {
+        if (-not (Get-OriginUrl $t.Path)) { Write-ChildLog $io "[$($t.Label)] 沒有 origin，略過" }
+        else {
+            Write-ChildLog $io "[$($t.Label)] git fetch origin"
+            $ga = @('fetch', '--no-recurse-submodules')
+            if ($prune) { $ga += '--prune' }
+            $ga += 'origin'
+            $r = Invoke-Git -Repo $t.Path -GitArgs $ga -AllowFail
+            foreach ($ln in @($r.Lines | Where-Object { $_ -and $_ -notmatch '^\s*$' } | Select-Object -Last 12)) { Write-ChildLog $io "  $ln" }
+            if ($r.Code -ne 0) { $failed += "$($t.Label)（exit $($r.Code)）"; Write-ChildLog $io "[$($t.Label)] 失敗" }
+            else { Write-ChildLog $io "[$($t.Label)] 完成" }
+        }
+        $io.Done++
+        Write-ChildProgress $io
+    }
+    Write-ChildLog $io "Fetch 結束：$($targets.Count) 個 Repo，失敗 $($failed.Count) 個"
+    return [ordered]@{ targets = $targets.Count; failed = $failed; sameRepo = $sameRepo }
+}
+
+function Invoke-WorktreeChild($b, $io) {
+    $io.Total = 1
+    Write-ChildProgress $io '建立 Worktree'
+    Write-ChildLog $io "git worktree add -b $($b.branch) $($b.target) $($b.startingPoint)"
+    $r = Invoke-Git -Repo ([string]$b.source) -GitArgs @('worktree', 'add', '-b', [string]$b.branch, [string]$b.target, [string]$b.startingPoint) -AllowFail
+    foreach ($ln in @($r.Lines | Where-Object { $_ } | Select-Object -Last 10)) { Write-ChildLog $io "  $ln" }
+    if ($r.Code -ne 0) { throw "建立 Worktree 失敗（exit $($r.Code)）" }
+    $io.Done = 1
+    Write-ChildLog $io "完成：$($b.target)"
+    return [ordered]@{ target = [string]$b.target; branch = [string]$b.branch }
+}
+
+function Invoke-JobChild([string]$InFile, [string]$Dir) {
+    $io = New-ChildIo $Dir
+    $res = [ordered]@{ state = 'Done'; error = $null; result = $null }
+    try {
+        $b = [System.IO.File]::ReadAllText($InFile) | ConvertFrom-Json
+        $res.result = switch ([string]$b.kind) {
+            'sync-preview' { Invoke-PreviewChild $b $io }
+            'sync-apply'   { Invoke-ApplyChild $b $io }
+            'fetch'        { Invoke-FetchChild $b $io }
+            'worktree'     { Invoke-WorktreeChild $b $io }
+            default        { throw "未知的工作類型：$($b.kind)" }
+        }
+        if ($res.result -and $res.result.Contains('stale') -and $res.result.stale) { $res.state = 'Failed'; $res.error = 'planStale' }
+        elseif ($res.result -and $res.result.Contains('failed') -and @($res.result.failed).Count -gt 0) {
+            $res.state = 'Failed'; $res.error = "有 $(@($res.result.failed).Count) 筆失敗"
+        }
+    } catch {
+        $res.state = 'Failed'
+        $res.error = $_.Exception.Message
+        Write-ChildLog $io "錯誤：$($_.Exception.Message)"
+        foreach ($st in (($_.ScriptStackTrace -split "`n") | Select-Object -First 4)) { Write-ChildLog $io "  at $st" }
+    }
+    Write-ChildProgress $io
+    Write-JsonFile (Join-Path $Dir 'result.json') $res 12
+}
+
+# ---- 子行程模式：跑一次、結果寫檔後結束（驗證、初始化、背景工作都是短命行程，不占主迴圈） ----
+if ($JobOnce) {
+    try { Invoke-JobChild $InFile $OutDir } catch { exit 1 }
+    exit 0
+}
 if ($ValidateOnce -or $SubInitOnce) {
     $result = $null
     try {
@@ -225,7 +558,11 @@ try { Copy-LegacyData $script:DataDir } catch { Write-Warning "舊資料複製�
 $script:Jobs = @{}
 $script:NextJobId = 1
 $script:Previews = @{}
+$script:PreviewKeep = 5     # 只留最近幾份預覽（完整 plan 在磁碟上），舊的連檔案一起刪
+$script:JobKeep = 100       # 記憶體裡最多留幾筆工作（與歷史紀錄上限一致）
 $script:Job = $null
+$script:JobRoot = Join-Path (Join-Path $(if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }) 'git-ref-mgr') 'jobs'
+$script:NextJobPump = Get-Date
 
 # Job 歷史落盤：每筆工作結束時附加寫入 jsonl，重啟服務後仍可追溯
 $script:HistoryFile = Join-Path $script:DataDir 'history.jsonl'
@@ -237,18 +574,20 @@ function New-ManagerJob([string]$Kind) {
         Id = $script:NextJobId
         Kind = $Kind
         State = 'Running'
-        Steps = New-Object System.Collections.Queue
         Lines = New-Object 'System.Collections.Generic.List[string]'
         Done = 0
         Total = 0
+        Phase = ''
         Result = $null
         Error = $null
-        FailedList = New-Object 'System.Collections.Generic.List[string]'
-        Applied = 0
         StartedAt = (Get-Date).ToString('HH:mm:ss')
         StartedAtFull = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
         Meta = $null
         Saved = $false
+        Proc = $null
+        Dir = $null
+        LogPos = [long]0
+        PreviewKeys = $null
     }
     $script:NextJobId++
     $script:Jobs[[int]$j.Id] = $j
@@ -259,32 +598,132 @@ function New-ManagerJob([string]$Kind) {
 function Job-Log($j, [string]$Msg) {
     if ([string]::IsNullOrWhiteSpace($Msg)) { return }
     $t = (Get-Date).ToString('HH:mm:ss')
-    foreach ($one in (@($Msg) | ForEach-Object { [string]$_ })) {
-        if (-not [string]::IsNullOrWhiteSpace($one)) { $j.Lines.Add("[$t] $one") }
-    }
-    if ($j.Lines.Count -gt 8000) { $j.Lines.RemoveRange(0, ($j.Lines.Count - 6000)) }
-}
-
-function Invoke-JobStep($j) {
-    $step = $j.Steps.Dequeue()
-    try {
-        & $step $j
-    } catch {
-        $j.State = 'Failed'
-        $j.Error = $_.Exception.Message
-        Job-Log $j "錯誤：$($_.Exception.Message)"
-        foreach ($stLine in (($_.ScriptStackTrace -split "`n") | Select-Object -First 6)) { Job-Log $j "  at $stLine" }
-    }
-    if ($j.State -eq 'Running' -and $j.Steps.Count -eq 0) { $j.State = 'Done' }
-    if ($j.State -ne 'Running' -and -not $j.Saved) {
-        $j.Saved = $true
-        Save-JobHistory $j
-    }
+    $j.Lines.Add("[$t] $Msg")
 }
 
 function Get-ActiveJob {
     if ($script:Job -and $script:Job.State -eq 'Running') { return $script:Job }
     return $null
+}
+
+function Start-ChildPs([string]$ArgLine) {
+    # 子行程用跟自己同一個 PowerShell（powershell.exe 或 pwsh）；Windows 上不開視窗
+    $exe = $script:PsExe
+    $p = @{ FilePath = $exe; ArgumentList = $ArgLine; PassThru = $true }
+    if ($env:OS -eq 'Windows_NT') { $p.WindowStyle = 'Hidden' }
+    return Start-Process @p
+}
+
+function Start-JobChild($j, $Req) {
+    $dir = Join-Path $script:JobRoot ([string]$j.Id)
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $j.Dir = $dir
+    $Req.kind = $j.Kind
+    $inFile = Join-Path $dir 'req.json'
+    [System.IO.File]::WriteAllText($inFile, (ConvertTo-Json -InputObject $Req -Depth 10 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+    $argLine = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$PSCommandPath`" -JobOnce -InFile `"$inFile`" -OutDir `"$dir`""
+    try { $j.Proc = Start-ChildPs $argLine }
+    catch {
+        $j.State = 'Failed'; $j.Error = "無法啟動背景工作：$($_.Exception.Message)"
+        Job-Log $j $j.Error
+        Complete-ManagerJob $j
+    }
+}
+
+function Read-JobLogFile($j) {
+    # 只讀到最後一個換行為止（半行留到下次），UTF-8 多位元組字不會被切開
+    $f = Join-Path $j.Dir 'log.txt'
+    if (-not (Test-Path -LiteralPath $f)) { return }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($f, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        if ($fs.Length -le $j.LogPos) { return }
+        [void]$fs.Seek($j.LogPos, [System.IO.SeekOrigin]::Begin)
+        $len = [int][Math]::Min($fs.Length - $j.LogPos, 4MB)
+        $buf = New-Object byte[] $len
+        $n = $fs.Read($buf, 0, $len)
+        $last = [Array]::LastIndexOf($buf, [byte]10, $n - 1)
+        if ($last -lt 0) { return }
+        $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $last)
+        $j.LogPos += ($last + 1)
+        foreach ($ln in ($text -split "`n")) { if ($ln) { $j.Lines.Add($ln.TrimEnd("`r")) } }
+        if ($j.Lines.Count -gt 8000) { $j.Lines.RemoveRange(0, ($j.Lines.Count - 6000)) }
+    } catch { } finally { if ($fs) { $fs.Dispose() } }
+}
+
+function Read-JsonFileSafe([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return ([System.IO.File]::ReadAllText($Path) | ConvertFrom-Json) } catch { return $null }
+}
+
+function Stop-ProcessTree($Proc) {
+    if (-not $Proc) { return }
+    try { if ($Proc.HasExited) { return } } catch { return }
+    if ($env:OS -eq 'Windows_NT') {
+        # powershell 5.1 的 Kill() 不會連帶結束 git 子行程
+        try { & taskkill.exe /PID $Proc.Id /T /F 2>&1 | Out-Null } catch { }
+    }
+    try { if (-not $Proc.HasExited) { $Proc.Kill($true) } } catch { try { $Proc.Kill() } catch { } }
+    try { [void]$Proc.WaitForExit(5000) } catch { }
+}
+
+function Complete-ManagerJob($j) {
+    # 預覽是畫面自動跑的（改路徑、勾選就重算），不寫進歷史，以免把同步／Fetch 紀錄擠掉
+    if (-not $j.Saved -and $j.Kind -ne 'sync-preview') { $j.Saved = $true; Save-JobHistory $j }
+    # 預覽成功：登記 plan 給「執行同步」用；其他工作的暫存資料夾直接刪
+    $keepDir = $false
+    if ($j.Kind -eq 'sync-preview' -and $j.State -eq 'Done' -and $j.PreviewKeys) {
+        $plan = Join-Path $j.Dir 'plan.json'
+        if (Test-Path -LiteralPath $plan) {
+            $mis = @()
+            foreach ($d in @($j.Result.perDst)) { if ($d.originMismatch -and -not $d.fatal) { $mis += [string]$d.dst } }
+            $script:Previews[[int]$j.Id] = [pscustomobject]@{ PlanFile = $plan; Dir = $j.Dir; Keys = $j.PreviewKeys; Mismatch = $mis; Src = [string]$j.Meta.src }
+            $keepDir = $true
+            $old = @($script:Previews.Keys | Sort-Object -Descending | Select-Object -Skip $script:PreviewKeep)
+            foreach ($k in $old) {
+                try { Remove-Item -LiteralPath $script:Previews[$k].Dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+                $script:Previews.Remove($k)
+            }
+        }
+    }
+    if (-not $keepDir -and $j.Dir) { try { Remove-Item -LiteralPath $j.Dir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+    $j.Proc = $null
+    # 記憶體只留最近 N 筆工作（舊版 log 與預覽永遠不放）
+    $ids = @($script:Jobs.Keys | Sort-Object -Descending)
+    foreach ($k in ($ids | Select-Object -Skip $script:JobKeep)) { if ($script:Jobs[$k].State -ne 'Running') { $script:Jobs.Remove($k) } }
+}
+
+function Update-ActiveJob {
+    $j = Get-ActiveJob
+    if (-not $j -or -not $j.Proc) { return }
+    Read-JobLogFile $j
+    $pg = Read-JsonFileSafe (Join-Path $j.Dir 'progress.json')
+    if ($pg) { $j.Done = [int]$pg.done; $j.Total = [int]$pg.total; $j.Phase = [string]$pg.phase }
+    $exited = $true
+    try { $exited = $j.Proc.HasExited } catch { $exited = $true }
+    if (-not $exited) { return }
+    Read-JobLogFile $j
+    $res = Read-JsonFileSafe (Join-Path $j.Dir 'result.json')
+    if ($res) {
+        $j.State = [string]$res.state
+        $j.Error = $res.error
+        $j.Result = $res.result
+    } else {
+        $code = $null; try { $code = $j.Proc.ExitCode } catch { }
+        $j.State = 'Failed'; $j.Error = "背景工作異常結束（exit $code）"
+        Job-Log $j $j.Error
+    }
+    Complete-ManagerJob $j
+}
+
+function Stop-ManagerJob($j, [string]$Why = '已取消') {
+    Stop-ProcessTree $j.Proc
+    Read-JobLogFile $j
+    $j.State = 'Cancelled'
+    $j.Error = $Why
+    Job-Log $j $Why
+    Complete-ManagerJob $j
 }
 
 # ---- Job 歷史：落盤、載入 ----
@@ -340,14 +779,16 @@ function Read-JobHistory {
                 Id = $id
                 Kind = [string]$o.kind
                 State = [string]$o.state
-                Steps = New-Object System.Collections.Queue
                 Lines = New-Object 'System.Collections.Generic.List[string]'
                 Done = 0
                 Total = 0
+                Phase = ''
                 Result = $o.result
                 Error = [string]$o.error
-                FailedList = New-Object 'System.Collections.Generic.List[string]'
-                Applied = 0
+                Proc = $null
+                Dir = $null
+                LogPos = [long]0
+                PreviewKeys = $null
                 StartedAt = [string]$o.startedAt
                 StartedAtFull = [string]$o.startedAt
                 Meta = $o.meta
@@ -391,9 +832,20 @@ function Get-HistorySummary($rec) {
     }
 }
 
-function Set-Preview([int]$Id, $Plan) {
-    # 閉包內 $script: 會指向閉包模組作用域，必須經由此函式存取。
-    $script:Previews[$Id] = $Plan
+function Get-PlanKeys($b, [string[]]$Dsts, [string]$HeadsPrefix) {
+    # 預覽與套用要比對的條件：任何一項不同，套用就要求重新預覽
+    $hasSub = ($b.PSObject.Properties.Name -contains 'submodules')
+    $subs = '*'
+    if ($hasSub) { $subs = (@(@($b.submodules) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).ToLowerInvariant() }) | Sort-Object) -join "`n" }
+    return @{
+        Dsts = (@(@($Dsts) | Where-Object { $_ } | ForEach-Object { Get-NormalizedRepoKey $_ } | Select-Object -Unique) | Sort-Object) -join "`n"
+        Subs = $subs
+        HeadsPrefix = [string]$HeadsPrefix
+        Origin = [string][bool]$b.includeOrigin
+        Heads = [string][bool]$b.includeHeads
+        Recurse = [string][bool]$b.recurse
+        Overwrite = [string][bool]$b.overwrite
+    }
 }
 
 # ---------------- HTTP 基礎 ----------------
@@ -463,7 +915,7 @@ function Read-JsonBody($req) {
 # 主程序只負責接收與派工：長 git 操作交給短命子行程，連線保持開啟；
 # 主迴圈每輪 Poll 子行程，結束後才把結果寫回對應連線，其間照常接新請求。
 $script:PendingOps = New-Object 'System.Collections.Generic.List[object]'
-$script:OpTmpDir = Join-Path $env:TEMP 'git-ref-mgr'
+$script:OpTmpDir = Join-Path $(if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }) 'git-ref-mgr'
 $script:ValMaxParallel = 3        # 驗證子行程併行上限（超出的排隊）
 $script:ValTimeoutSec = 120
 $script:InitTimeoutSec = 1200     # Submodule 初始化從本機複製，大顆也綽綽有餘
@@ -513,7 +965,7 @@ function Start-PendingProc($op) {
     $mode = if ($op.Kind -eq 'validate') { '-ValidateOnce' } else { '-SubInitOnce' }
     $timeoutSec = if ($op.Kind -eq 'validate') { $script:ValTimeoutSec } else { $script:InitTimeoutSec }
     $argLine = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$PSCommandPath`" $mode -InFile `"$($op.ReqFile)`" -OutFile `"$($op.OutFile)`""
-    $op.Proc = Start-Process powershell.exe $argLine -WindowStyle Hidden -PassThru
+    $op.Proc = Start-ChildPs $argLine
     $op.Deadline = (Get-Date).AddSeconds($timeoutSec)
 }
 
@@ -620,6 +1072,7 @@ function Get-UiFile([string]$path) {
         '/tb-theme.js' = 'tb-theme.js'
         '/tb-icons.js' = 'tb-icons.js'
         '/tb-dirpicker.js' = 'tb-dirpicker.js'
+        '/tb-kit.js' = 'tb-kit.js'
     }
     if (-not $map.ContainsKey($path)) { return $null }
     $file = Join-Path (Join-Path $PSScriptRoot 'ui') $map[$path]
@@ -633,6 +1086,7 @@ function Get-UiFile([string]$path) {
         'tb-theme.js' { 'application/javascript; charset=utf-8' }
         'tb-icons.js' { 'application/javascript; charset=utf-8' }
         'tb-dirpicker.js' { 'application/javascript; charset=utf-8' }
+        'tb-kit.js' { 'application/javascript; charset=utf-8' }
     }
     [pscustomobject]@{ Type = $type; Bytes = [System.IO.File]::ReadAllBytes($file) }
 }
@@ -712,6 +1166,7 @@ function Route-Request($req, $ctx) {
                 port = $Port
                 busy = [bool]$act
                 activeJobId = $(if ($act) { $act.Id } else { $null })
+                activeJob = $(if ($act) { [pscustomobject]@{ id = $act.Id; kind = $act.Kind; done = [int]$act.Done; total = [int]$act.Total; phase = [string]$act.Phase; startedAt = $act.StartedAtFull } } else { $null })
                 activeValidations = Get-PendingValidateCount
                 subInitBusy = Test-PendingSubInit
             })
@@ -875,186 +1330,39 @@ function Route-Request($req, $ctx) {
             if (Get-ActiveJob) { Send-Text $ctx 409 'SERVER_BUSY'; return }
             if (Test-PendingSubInit) { Send-Text $ctx 409 'SUBINIT_BUSY'; return }
             $b = Read-JsonBody $req
-            $src = [string]$b.src
-            # 目的 Repo：dstList（陣列，可多個）或 dst（單一個，相容舊前端）
+            $src = ([string]$b.src).Trim()
+            if (-not $src) { Send-Text $ctx 400 '沒有來源 Repo'; return }
+            # 目的 Repo：dstList（陣列，可多個）或 dst（單一個，相容舊前端）。去重時斜線方向、大小寫、結尾斜線都視為同一個
             $dstArr = @()
             if ($b.PSObject.Properties.Name -contains 'dstList') { $dstArr = @($b.dstList | ForEach-Object { ([string]$_).Trim() }) }
             elseif (-not [string]::IsNullOrWhiteSpace($b.dst)) { $dstArr = @(([string]$b.dst).Trim()) }
             $seenDst = @{}; $dstClean = @()
             foreach ($dd in $dstArr) {
                 if ([string]::IsNullOrWhiteSpace($dd)) { continue }
-                $k = $dd.ToLowerInvariant().TrimEnd('\')
+                # 能解析成 Git 根目錄就用根目錄比（同一個 Repo 的子資料夾也算重複）；解析不了交給背景工作回報錯誤
+                $k = try { Get-NormalizedRepoKey (Get-GitRoot $dd) } catch { Get-NormalizedRepoKey $dd }
                 if ($seenDst.ContainsKey($k)) { continue }
                 $seenDst[$k] = $true; $dstClean += $dd
             }
             $dstArr = @($dstClean)
             if ($dstArr.Count -eq 0) { Send-Text $ctx 400 '未指定任何目的 Repo'; return }
-            $includeOrigin = [bool]$b.includeOrigin
-            $includeHeads = [bool]$b.includeHeads
-            # 本地 Branch 備份命名空間：空白＝core 預設 refs/sync/source-heads；非法直接 400（不進 job）
             $headsPrefix = ''
             if ($b.PSObject.Properties.Name -contains 'headsPrefix') {
                 try { $headsPrefix = Test-RefPrefixFormat ([string]$b.headsPrefix) }
                 catch { Send-Text $ctx 400 $_.Exception.Message; return }
             }
-            $recurse = [bool]$b.recurse
-            # Submodule 勾選過濾：body 有 submodules 陣列 -> 只處理被勾選者；沒有該欄位 -> 全部（CLI/舊行為）
             $hasSubFilter = ($b.PSObject.Properties.Name -contains 'submodules')
-            $subSet = @{}
-            if ($hasSubFilter) {
-                foreach ($q in @($b.submodules)) {
-                    if (-not [string]::IsNullOrWhiteSpace([string]$q)) { $subSet[[string]$q.ToLowerInvariant()] = $true }
-                }
-            }
-            $subFilterKey = $null
-            if ($hasSubFilter) { $subFilterKey = (@($subSet.Keys | Sort-Object) -join "`n") }
-            $dstListKey = (@($dstArr | ForEach-Object { $_.ToLowerInvariant().TrimEnd('\') }) | Sort-Object) -join "`n"
+            $subs = @()
+            if ($hasSubFilter) { $subs = @($b.submodules | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ }) }
+            $keys = Get-PlanKeys $b $dstArr $headsPrefix
             $j = New-ManagerJob 'sync-preview'
-            # 注意：preview 不接受 forceOrigin（那是 apply 階段的事），Meta 不記此欄
             $j.Meta = [ordered]@{ src = $src; dsts = @($dstArr) }
-            $j.Total = 1   # init 步驟；submodule worker 由 init 動態追加
-            Job-Log $j "預覽：$src -> $($dstArr.Count) 個目的 Repo（origin=$includeOrigin heads=$includeHeads$(if ($includeHeads) { if ($headsPrefix) { "->$headsPrefix" } else { '->refs/sync/source-heads' } }) submodule=$recurse$(if ($hasSubFilter) { " 勾選=$($subSet.Count)" }))"
-            # $box 為各步驟共享的可變容器（閉包捕獲 hashtable 是捕獲參考）。
-            # 注意：所有閉包一律在 route 層建立；PS 5.1 在閉包內再 GetNewClosure 不可靠。
-            $box = @{ Src = $src; DstArr = $dstArr; Namespaces = @(); Queue = (New-Object System.Collections.Queue); Worker = $null; Fin = $null; PerDst = @{} }
-            $init = {
-                param($j)
-                $rootA = try { Get-GitRoot $src } catch { throw "A：$($_.Exception.Message)" }
-                $namespaces = @()
-                if ($includeOrigin) { $namespaces += 'refs/remotes/origin' }
-                if ($includeHeads)  { $namespaces += 'refs/heads' }
-                if (@($namespaces).Count -eq 0) { throw '未選擇任何要同步的 Ref 類型。' }
-                $urlA = Get-OriginUrl $rootA
-                $box.Namespaces = @($namespaces)
-                $subsA = $null
-                if ($recurse) {
-                    $subsA = @(Get-InitializedSubmodulePaths $rootA)
-                    Job-Log $j "A 已初始化 Submodule：$($subsA.Count) 個"
-                }
-                for ($di = 0; $di -lt $box.DstArr.Count; $di++) {
-                    $dRaw = [string]$box.DstArr[$di]
-                    $pd = @{ Dst = $dRaw; RootB = $null; Fatal = $null; OriginMismatch = $false; OriginA = $urlA; OriginB = $null
-                             Entries = (New-Object 'System.Collections.Generic.List[object]'); Skipped = (New-Object 'System.Collections.Generic.List[object]') }
-                    $box.PerDst[$di] = $pd
-                    $tag = "[B$di] "
-                    $rootB = $null
-                    try { $rootB = Get-GitRoot $dRaw } catch { $pd.Fatal = $_.Exception.Message; Job-Log $j "$tag 無法讀取目的 Repo：$($_.Exception.Message)"; continue }
-                    if ((Get-CommonDir $rootA) -eq (Get-CommonDir $rootB)) {
-                        $pd.Fatal = 'A 與 B 共用同一個 Git Repository（Worktree），不需同步 Ref。'
-                        Job-Log $j "$tag $($pd.Fatal)"
-                        continue
-                    }
-                    $urlB = Get-OriginUrl $rootB
-                    $pd.RootB = $rootB; $pd.OriginB = $urlB
-                    $pd.OriginMismatch = ($includeOrigin -and ($urlA -ne $urlB))
-                    if ($pd.OriginMismatch) { Job-Log $j "$tag 兩邊 origin 不同（A: $urlA / B: $urlB），執行需 forceOrigin" }
-                    $m = Get-RefPairUpdates $rootA $rootB $box.Namespaces $headsPrefix
-                    $pd.Entries.Add([pscustomobject]@{ Label = '主 Repo'; Src = $rootA; Dst = $rootB; UpdateList = $m.UpdateList; Add = $m.Add; Update = $m.Update; Conflicts = @($m.Conflicts) }) | Out-Null
-                    Job-Log $j ("$tag 主 Repo：新增 {0}、更新 {1}、衝突略過 {2}" -f $m.Add, $m.Update, @($m.Conflicts).Count)
-                    if (-not $recurse) { continue }
-                    $subsB = @(Get-InitializedSubmodulePaths $rootB)
-                    $bMap = @{}
-                    foreach ($q in $subsB) { $bMap[$q.ToLowerInvariant()] = $q }
-                    $aSet = @{}
-                    foreach ($q in $subsA) { $aSet[$q.ToLowerInvariant()] = $true }
-                    foreach ($p in $subsA) {
-                        if ($p -like '*/.git/modules/*') { continue }
-                        $key = $p.ToLowerInvariant()
-                        if ($hasSubFilter -and -not $subSet.ContainsKey($key)) { $pd.Skipped.Add([pscustomobject]@{ Path = $p; Reason = '使用者未勾選此 Submodule' }) | Out-Null; continue }
-                        if (-not $bMap.ContainsKey($key)) { $pd.Skipped.Add([pscustomobject]@{ Path = $p; Reason = 'Repo B 尚未初始化該 Submodule' }) | Out-Null; continue }
-                        $subA = Join-Path $rootA $p
-                        $subB = Join-Path $rootB $bMap[$key]
-                        $ua = Get-OriginUrl $subA
-                        $ub = Get-OriginUrl $subB
-                        if ($ua -ne $ub) { $pd.Skipped.Add([pscustomobject]@{ Path = $p; Reason = "兩邊 origin URL 不同（$ua / $ub），避免誤覆蓋" }) | Out-Null; continue }
-                        if ((Get-CommonDir $subA) -eq (Get-CommonDir $subB)) { $pd.Skipped.Add([pscustomobject]@{ Path = $p; Reason = '兩邊共用同一個 Submodule Repo，不需同步' }) | Out-Null; continue }
-                        $box.Queue.Enqueue([pscustomobject]@{ Path = $p; SubA = $subA; SubB = $subB; DstIdx = $di }) | Out-Null
-                        $j.Total++
-                    }
-                    foreach ($q in $subsB) {
-                        if ($q -like '*/.git/modules/*') { continue }
-                        if ($hasSubFilter -and -not $subSet.ContainsKey($q.ToLowerInvariant())) { continue }   # 未勾選且僅存在於 B：不列參考訊息
-                        if (-not $aSet.ContainsKey($q.ToLowerInvariant())) { $pd.Skipped.Add([pscustomobject]@{ Path = $q; Reason = 'Repo A 沒有此 Submodule（僅供參考，不影響同步）' }) | Out-Null }
-                    }
-                }
-                $nWork = $box.Queue.Count
-                for ($k = 0; $k -lt $nWork; $k++) { $j.Steps.Enqueue($box.Worker) | Out-Null }
-                $j.Steps.Enqueue($box.Fin) | Out-Null
-                $j.Done++
-            }.GetNewClosure()
-            $worker = {
-                param($j)
-                $pair = $box.Queue.Dequeue()
-                $sm = Get-RefPairUpdates $pair.SubA $pair.SubB $box.Namespaces $headsPrefix
-                $box.PerDst[[int]$pair.DstIdx].Entries.Add([pscustomobject]@{ Label = "Submodule: $($pair.Path)"; Src = $pair.SubA; Dst = $pair.SubB; UpdateList = $sm.UpdateList; Add = $sm.Add; Update = $sm.Update; Conflicts = @($sm.Conflicts) }) | Out-Null
-                Job-Log $j ("[B$($pair.DstIdx)] [$($pair.Path)] 新增 {0}、更新 {1}、衝突略過 {2}" -f $sm.Add, $sm.Update, @($sm.Conflicts).Count)
-                $j.Done++
-            }.GetNewClosure()
-            $fin = {
-                    param($j)
-                    $perDstFull = @()
-                    $perDstJson = @()
-                    $gAdd = 0; $gUpd = 0; $gConf = 0
-                    for ($di = 0; $di -lt $box.DstArr.Count; $di++) {
-                        $pd = $box.PerDst[$di]
-                        # PS 5.1 陷阱：@() 直接包 List[object] 會拋 Argument types do not match，须经管道展開
-                        $entries = @($pd.Entries | ForEach-Object { $_ })
-                        $skipped = @($pd.Skipped | ForEach-Object { $_ })
-                        $tAdd = 0; $tUpd = 0; $tConf = 0
-                        if (-not $pd.Fatal) {
-                            $tAdd = (@($entries | ForEach-Object { $_.Add }) | Measure-Object -Sum).Sum
-                            $tUpd = (@($entries | ForEach-Object { $_.Update }) | Measure-Object -Sum).Sum
-                            $tConf = (@($entries | ForEach-Object { @($_.Conflicts).Count }) | Measure-Object -Sum).Sum
-                            if (-not $tAdd) { $tAdd = 0 }
-                            if (-not $tUpd) { $tUpd = 0 }
-                            if (-not $tConf) { $tConf = 0 }
-                            $gAdd += $tAdd; $gUpd += $tUpd; $gConf += $tConf
-                        }
-                        $perDstFull += [pscustomobject]@{
-                            Dst = $pd.Dst; Fatal = $pd.Fatal
-                            OriginMismatch = $pd.OriginMismatch; OriginA = $pd.OriginA; OriginB = $pd.OriginB
-                            Entries = $entries; Skipped = $skipped
-                            TotalAdd = $tAdd; TotalUpdate = $tUpd; TotalConflict = $tConf
-                        }
-                        $perDstJson += [pscustomobject]@{
-                            dst = $pd.Dst
-                            fatal = $pd.Fatal
-                            originMismatch = [bool]$pd.OriginMismatch
-                            originA = $pd.OriginA
-                            originB = $pd.OriginB
-                            totalAdd = [int]$tAdd
-                            totalUpdate = [int]$tUpd
-                            totalConflict = [int]$tConf
-                            entries = @($entries | ForEach-Object {
-                                [pscustomobject]@{
-                                    label = $_.Label
-                                    add = $_.Add
-                                    update = $_.Update
-                                    conflicts = @(($_.Conflicts | ForEach-Object { "$($_.To)（$($_.Reason)）" }) | Select-Object -First 20)
-                                }
-                            })
-                            skipped = @($skipped | ForEach-Object { "$($_.Path)：$($_.Reason)" })
-                        }
-                    }
-                    Set-Preview ([int]$j.Id) ([pscustomobject]@{
-                        Src = $src
-                        PerDst = $perDstFull
-                        SubFilterKey = $subFilterKey
-                        DstListKey = $dstListKey
-                        HeadsPrefixKey = $headsPrefix
-                        TotalAdd = $gAdd; TotalUpdate = $gUpd; TotalConflict = $gConf
-                    })
-                    $j.Result = [pscustomobject]@{
-                        perDst = $perDstJson
-                        totalAdd = [int]$gAdd
-                        totalUpdate = [int]$gUpd
-                        totalConflict = [int]$gConf
-                    }
-                    Job-Log $j ("預覽完成：{0} 個目的 Repo，合計新增 {1}、更新 {2}、衝突略過 {3}" -f $box.DstArr.Count, $gAdd, $gUpd, $gConf)
-                }.GetNewClosure()
-            $box.Worker = $worker
-            $box.Fin = $fin
-            $j.Steps.Enqueue($init) | Out-Null
+            $j.PreviewKeys = $keys
+            Start-JobChild $j ([ordered]@{
+                src = $src; dstList = @($dstArr); includeOrigin = [bool]$b.includeOrigin; includeHeads = [bool]$b.includeHeads
+                headsPrefix = $headsPrefix; recurse = [bool]$b.recurse; overwrite = [bool]$b.overwrite
+                hasSubFilter = $hasSubFilter; submodules = $subs
+            })
             Send-JsonRaw $ctx ([pscustomobject]@{ jobId = $j.Id })
             return
         }
@@ -1064,85 +1372,19 @@ function Route-Request($req, $ctx) {
             if (Test-PendingSubInit) { Send-Text $ctx 409 'SUBINIT_BUSY'; return }
             $b = Read-JsonBody $req
             $pid2 = [int]$b.jobId
-            if (-not $script:Previews.ContainsKey($pid2)) { Send-Text $ctx 404 '找不到預覽結果（請重新預覽）'; return }
+            if (-not $script:Previews.ContainsKey($pid2)) { Send-JsonRaw $ctx ([pscustomobject]@{ error = 'planStale'; reason = 'missing' }) 400; return }
             $p = $script:Previews[$pid2]
-            # 防護：apply 帶了 submodules 但與預覽時的勾選不一致 -> 請重新預覽
-            if ($b.PSObject.Properties.Name -contains 'submodules' -and $null -ne $p.PSObject.Properties['SubFilterKey'] -and $null -ne $p.SubFilterKey) {
-                $subNow = @(@($b.submodules | ForEach-Object { ([string]$_).ToLowerInvariant() }) | Sort-Object) -join "`n"
-                if ($subNow -cne $p.SubFilterKey) { Send-JsonRaw $ctx ([pscustomobject]@{ error = 'planStale' }) 400; return }
-            }
-            # 防護：apply 帶了 dstList 但與預覽時的目的 Repo 不一致 -> 請重新預覽
-            if ($b.PSObject.Properties.Name -contains 'dstList' -and $null -ne $p.PSObject.Properties['DstListKey'] -and $null -ne $p.DstListKey) {
-                $dstNow = @(@($b.dstList | ForEach-Object { ([string]$_).Trim().ToLowerInvariant().TrimEnd('\') }) | Where-Object { $_ } | Sort-Object) -join "`n"
-                if ($dstNow -cne $p.DstListKey) { Send-JsonRaw $ctx ([pscustomobject]@{ error = 'planStale' }) 400; return }
-            }
-            # 防護：備份命名空間與預覽時不一致 -> 請重新預覽（plan 內的 To 是用預覽時的命名空間算的）
-            if ($b.PSObject.Properties.Name -contains 'headsPrefix') {
-                $hpNow = ''
-                try { $hpNow = Test-RefPrefixFormat ([string]$b.headsPrefix) }
-                catch { Send-Text $ctx 400 $_.Exception.Message; return }
-                $hpPlan = if ($null -ne $p.PSObject.Properties['HeadsPrefixKey']) { [string]$p.HeadsPrefixKey } else { '' }
-                if ($hpNow -cne $hpPlan) { Send-JsonRaw $ctx ([pscustomobject]@{ error = 'planStale'; reason = 'headsPrefix' }) 400; return }
-            }
-            # （舊版單 B plan 的相容包裝已移除：Previews 僅存於記憶體，
-            #   本版預覽必含 PerDst，舊 plan 不可能存活到升級後的行程）
-            $mismatchDsts = @($p.PerDst | Where-Object { $_.OriginMismatch -and -not $_.Fatal })
-            if ($mismatchDsts.Count -gt 0 -and -not [bool]$b.forceOrigin) {
-                Send-JsonRaw $ctx ([pscustomobject]@{
-                    error = 'originMismatch'
-                    originA = @($mismatchDsts)[0].OriginA
-                    originB = @($mismatchDsts)[0].OriginB
-                    mismatchDsts = @($mismatchDsts | ForEach-Object { $_.Dst })
-                }) 400
-                return
+            # 畫面上的選項與預覽時不同（目的 Repo、Submodule 勾選、origin／本地分支、命名空間、覆蓋規則）→ 請重新預覽
+            $hp = ''
+            try { $hp = Test-RefPrefixFormat ([string]$b.headsPrefix) } catch { Send-Text $ctx 400 $_.Exception.Message; return }
+            $dstNow = @(@($b.dstList | ForEach-Object { ([string]$_).Trim() }) | Where-Object { $_ })
+            $now = Get-PlanKeys $b $dstNow $hp
+            foreach ($k in @('Dsts', 'Subs', 'HeadsPrefix', 'Origin', 'Heads', 'Recurse', 'Overwrite')) {
+                if ([string]$now[$k] -cne [string]$p.Keys[$k]) { Send-JsonRaw $ctx ([pscustomobject]@{ error = 'planStale'; reason = $k }) 400; return }
             }
             $j = New-ManagerJob 'sync-apply'
-            $j.Meta = [ordered]@{ src = $p.Src; dsts = @($p.PerDst | ForEach-Object { $_.Dst }); forceOrigin = [bool]$b.forceOrigin; previewId = $pid2 }
-            $todo = @()
-            foreach ($pd in $p.PerDst) {
-                if ($pd.Fatal) { continue }
-                foreach ($e in $pd.Entries) {
-                    if (@($e.UpdateList).Count -gt 0) { $todo += [pscustomobject]@{ Dst = $pd.Dst; Entry = $e } }
-                }
-            }
-            $j.Total = $todo.Count
-            Job-Log $j "開始套用預覽 #$pid2（$($todo.Count) 個 Repo，目的 Repo $($p.PerDst.Count) 個）"
-            foreach ($t in $todo) {
-                $tCopy = $t
-                $step = {
-                    param($j)
-                    $eCopy = $tCopy.Entry
-                    $tag = "[$($tCopy.Dst) / $($eCopy.Label)]"
-                    Job-Log $j "$tag 同步 $($eCopy.Add + $eCopy.Update) 個 Ref..."
-                    $res = Invoke-RefPairSync -Src $eCopy.Src -Dst $eCopy.Dst -Updates $eCopy.UpdateList -OnLog { param($m) Job-Log $j $m }
-                    $j.Applied += $res.Applied
-                    foreach ($f in @($res.Failed)) { $j.FailedList.Add("$tag $f") | Out-Null }
-                    Job-Log $j "$tag 完成 $($res.Applied) 筆"
-                    $j.Done++
-                }.GetNewClosure()
-                $j.Steps.Enqueue($step) | Out-Null
-            }
-            $sum = {
-                param($j)
-                $conflictAll = @()
-                $skippedAll = @()
-                foreach ($pd in $p.PerDst) {
-                    foreach ($e in $pd.Entries) {
-                        foreach ($c in @($e.Conflicts)) { $conflictAll += "[$($pd.Dst)] $($e.Label)：$($c.To)（$($c.Reason)）" }
-                    }
-                    foreach ($s in $pd.Skipped) { $skippedAll += "[$($pd.Dst)] $($s.Path)：$($s.Reason)" }
-                }
-                $j.Result = [pscustomobject]@{
-                    applied = $j.Applied
-                    failed = @($j.FailedList)
-                    conflictSkipped = [int]$p.TotalConflict
-                    conflicts = $conflictAll
-                    skippedSubmodules = $skippedAll
-                }
-                if ($j.FailedList.Count -gt 0) { $j.State = 'Failed'; $j.Error = "有 $($j.FailedList.Count) 筆 Ref 套用失敗" }
-                Job-Log $j "全部完成：套用 $($j.Applied) 筆，失敗 $($j.FailedList.Count) 筆"
-            }.GetNewClosure()
-            $j.Steps.Enqueue($sum) | Out-Null
+            $j.Meta = [ordered]@{ src = $p.Src; dsts = @($dstNow); forceOrigin = [bool]$b.forceOrigin; previewId = $pid2 }
+            Start-JobChild $j ([ordered]@{ planFile = $p.PlanFile; forceOrigin = [bool]$b.forceOrigin })
             Send-JsonRaw $ctx ([pscustomobject]@{ jobId = $j.Id })
             return
         }
@@ -1152,55 +1394,13 @@ function Route-Request($req, $ctx) {
             if (Test-PendingSubInit) { Send-Text $ctx 409 'SUBINIT_BUSY'; return }
             $b = Read-JsonBody $req
             if (-not [bool]$b.confirm) { Send-Text $ctx 400 '缺少 confirm=true（這是第二次確認）'; return }
-            $repoA = [string]$b.repoA
-            $repoB = [string]$b.repoB
-            $prune = [bool]$b.prune
-            $recurse = [bool]$b.recurse
-            $rootA = Get-GitRoot $repoA
-            $rootB = $null
-            if (-not [string]::IsNullOrWhiteSpace($repoB)) {
-                $rootB = Get-GitRoot $repoB
-                if ((Get-CommonDir $rootA) -eq (Get-CommonDir $rootB)) {
-                    Write-Verbose 'B 與 A 共用 repo'
-                    $rootB = $null
-                }
-            }
-            $targets = @(Get-FetchTargets $rootA $recurse)
-            if ($rootB) { $targets += @(Get-FetchTargets $rootB $recurse | ForEach-Object { [pscustomobject]@{ Label = "B / $($_.Label)"; Path = $_.Path } }) }
+            $repoA = ([string]$b.repoA).Trim()
+            $repoB = ([string]$b.repoB).Trim()
+            try { [void](Get-GitRoot $repoA) } catch { Send-Text $ctx 400 "A：$($_.Exception.Message)"; return }
+            if ($repoB) { try { [void](Get-GitRoot $repoB) } catch { Send-Text $ctx 400 "B：$($_.Exception.Message)"; return } }
             $j = New-ManagerJob 'fetch'
-            $j.Meta = [ordered]@{ repoA = $repoA; repoB = $repoB; prune = [bool]$prune; recurse = [bool]$recurse }
-            $j.Total = $targets.Count
-            Job-Log $j "Fetch 開始：共 $($targets.Count) 個 Repo（prune=$prune）"
-            foreach ($t in $targets) {
-                $tCopy = $t
-                $step = {
-                    param($j)
-                    if (-not (Get-OriginUrl $tCopy.Path)) {
-                        Job-Log $j "[$($tCopy.Label)] 沒有 origin，已略過"
-                        $j.Done++
-                        return
-                    }
-                    Job-Log $j "[$($tCopy.Label)] git fetch origin ..."
-                    $ga = @('fetch', '--no-recurse-submodules')
-                    if ($prune) { $ga += '--prune' }
-                    $ga += 'origin'
-                    $r = Invoke-Git -Repo $tCopy.Path -GitArgs $ga -AllowFail
-                    if ($r.Code -ne 0) {
-                        $j.FailedList.Add("$($tCopy.Label)（exit $($r.Code)）") | Out-Null
-                        Job-Log $j "[$($tCopy.Label)] 失敗：$((@($r.Lines) | Select-Object -Last 2) -join ' | ')"
-                    } else {
-                        Job-Log $j "[$($tCopy.Label)] 完成"
-                    }
-                    $j.Done++
-                }.GetNewClosure()
-                $j.Steps.Enqueue($step) | Out-Null
-            }
-            $sum = {
-                param($j)
-                $j.Result = [pscustomobject]@{ targets = $j.Total; failed = @($j.FailedList) }
-                if ($j.FailedList.Count -gt 0) { $j.State = 'Failed'; $j.Error = "有 $($j.FailedList.Count) 個 Repo Fetch 失敗" }
-            }.GetNewClosure()
-            $j.Steps.Enqueue($sum) | Out-Null
+            $j.Meta = [ordered]@{ repoA = $repoA; repoB = $repoB; prune = [bool]$b.prune; recurse = [bool]$b.recurse }
+            Start-JobChild $j ([ordered]@{ repoA = $repoA; repoB = $repoB; prune = [bool]$b.prune; recurse = [bool]$b.recurse })
             Send-JsonRaw $ctx ([pscustomobject]@{ jobId = $j.Id })
             return
         }
@@ -1219,8 +1419,8 @@ function Route-Request($req, $ctx) {
             $source = [string]$b.source
             $parent = [string]$b.parent
             $folderName = [string]$b.folderName
-            $branch = [string]$b.branch
-            $startingPoint = [string]$b.startingPoint
+            $branch = ([string]$b.branch).Trim()
+            $startingPoint = ([string]$b.startingPoint).Trim()
             if ([string]::IsNullOrWhiteSpace($startingPoint)) { $startingPoint = 'HEAD' }
             $chk = Test-WorktreeRequest -Source $source -Parent $parent -FolderName $folderName -Branch $branch -StartingPoint $startingPoint
             if (-not $chk.AllOk) {
@@ -1229,19 +1429,19 @@ function Route-Request($req, $ctx) {
                 return
             }
             $j = New-ManagerJob 'worktree'
-            $j.Meta = [ordered]@{ source = $source; parent = $parent; folder = $folderName; branch = $branch; startingPoint = $startingPoint }
-            $j.Total = 1
-            Job-Log $j "建立 Worktree：$($chk.Target)（Branch：$branch）"
-            $step = {
-                param($j)
-                $r = Invoke-Git -Repo $chk.Source -GitArgs @('worktree', 'add', '-b', $branch, $chk.Target, $startingPoint) -AllowFail
-                if ($r.Code -ne 0) { throw "建立 Worktree 失敗：$((@($r.Lines) | Select-Object -Last 3) -join ' | ')" }
-                Job-Log $j "完成：$($chk.Target)"
-                $j.Result = [pscustomobject]@{ target = $chk.Target; branch = $branch }
-                $j.Done = 1
-            }.GetNewClosure()
-            $j.Steps.Enqueue($step) | Out-Null
+            $j.Meta = [ordered]@{ source = $source; parent = $parent; folder = $folderName; branch = $branch; startingPoint = $startingPoint; target = $chk.Target }
+            Start-JobChild $j ([ordered]@{ source = $chk.Source; target = $chk.Target; branch = $branch; startingPoint = $startingPoint })
             Send-JsonRaw $ctx ([pscustomobject]@{ jobId = $j.Id })
+            return
+        }
+
+        '/api/jobs/cancel' {
+            if ($req.Method -ne 'POST') { Send-Text $ctx 405 'Method Not Allowed'; return }
+            $b = Read-JsonBody $req
+            $j = Get-ActiveJob
+            if (-not $j -or ($b.id -and [int]$b.id -ne [int]$j.Id)) { Send-Text $ctx 409 '這個工作已經結束'; return }
+            Stop-ManagerJob $j '已手動停止'
+            Send-JsonRaw $ctx ([pscustomobject]@{ ok = $true; id = $j.Id })
             return
         }
 
@@ -1296,6 +1496,9 @@ function Route-Request($req, $ctx) {
                 state = $j.State
                 done = [int]$j.Done
                 total = [int]$j.Total
+                phase = [string]$j.Phase
+                startedAt = [string]$j.StartedAtFull
+                meta = $j.Meta
                 log = $newLines
                 next = $j.Lines.Count
                 result = $j.Result
@@ -1415,6 +1618,8 @@ if ($ParentPid -gt 0) {
 $script:NextParentCheck = Get-Date
 $script:ShutdownRequested = $false
 
+# 上次留下的背景工作暫存（預覽 plan 只在本次執行有效）
+try { if (Test-Path -LiteralPath $script:JobRoot) { Remove-Item -LiteralPath $script:JobRoot -Recurse -Force -ErrorAction SilentlyContinue } } catch { }
 Read-JobHistory
 if ($script:History.Count -gt 0) {
     Write-Host "已載入 Job 歷史紀錄 $($script:History.Count) 筆（$($script:HistoryFile)）" -ForegroundColor Gray
@@ -1437,6 +1642,11 @@ try {
             if ($gone) { Write-Host '父行程已結束，自動關閉。' -ForegroundColor Gray; break }
         }
         Invoke-PendingOps   # 先結算已結束的子行程，避免空轉 Sleep 延後回覆
+        if ((Get-Date) -ge $script:NextJobPump) {
+            # 背景工作在子行程裡跑：這裡只讀它的 log／進度／結果，主迴圈不會被卡住
+            $script:NextJobPump = (Get-Date).AddMilliseconds(150)
+            try { Update-ActiveJob } catch { }
+        }
         if (-not $script:PendingCtx) { $script:PendingCtx = $listener.BeginGetContext($null, $null) }
         if ($script:PendingCtx.IsCompleted) {
             $hctx = $null
@@ -1445,15 +1655,14 @@ try {
             if ($hctx) { Handle-Client $hctx }
             if ($script:ShutdownRequested) { Write-Host '收到關閉要求，結束。' -ForegroundColor Gray; break }
         }
-        elseif ((Get-ActiveJob)) {
-            Invoke-JobStep (Get-ActiveJob)
-        }
         else {
             [void]$script:PendingCtx.AsyncWaitHandle.WaitOne(60)
         }
     }
 }
 finally {
+    $act = Get-ActiveJob
+    if ($act) { try { Stop-ManagerJob $act '服務關閉，工作中斷' } catch { } }
     try { $listener.Stop(); $listener.Close() } catch { }
     Write-Host '已停止監聽。'
 }

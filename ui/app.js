@@ -1,2099 +1,922 @@
-'use strict';
-// Git Ref Manager Web 控制台前端
-// 圖標一律使用內嵌 Lucide SVG（離線可用，不使用 emoji 與外部字型）。
+/* Git Ref Manager 1.3 前端（ui-kit 4.0）
+ * 本地同步：填好就自動驗證＋自動預覽；改任何條件預覽就作廢重算；執行時用預覽的 plan（後端再鎖 SHA）。
+ * 所有工作都在後端背景子行程跑，這裡只輪詢狀態。 */
+(function () {
+  'use strict';
+  var $ = function (s) { return document.querySelector(s); };
+  var $$ = function (s) { return Array.prototype.slice.call(document.querySelectorAll(s)); };
+  function esc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function ic(n, size) { return window.TbIcons ? TbIcons.svg(n, { size: size || 16 }) : ''; }
+  function base(p) { p = String(p || '').replace(/[\\/]+$/, ''); var i = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/')); return i >= 0 ? p.slice(i + 1) || p : p; }
+  function normPath(p) { return String(p || '').trim().replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase(); }
+  function short(id) { return id ? String(id).slice(0, 7) : ''; }
+  function debounce(fn, ms) { var t = null; var f = function () { var a = arguments; clearTimeout(t); t = setTimeout(function () { fn.apply(null, a); }, ms); }; f.cancel = function () { clearTimeout(t); }; return f; }
+  function n(x) { return Number(x) || 0; }
+  function fmtN(x) { return n(x).toLocaleString(); }
 
-// ---------- 小工具 ----------
-function $(id) { return document.getElementById(id); }
-function esc(s) {
-  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-  });
-}
-
-// Lucide 圖標（ISC 授權）：stroke 繼承 currentColor
-var ICONS = (function () {
-  function svg(body, size) {
-    var s = size || 15;
-    return '<svg class="ic" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
-      'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
-  }
-  return {
-    folder: svg('<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>'),
-    folderOpen: svg('<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>'),
-    gitBranch: svg('<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>'),
-    search: svg('<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>'),
-    check: svg('<path d="M20 6 9 17l-5-5"/>'),
-    x: svg('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
-    alert: svg('<path d="m21.73 18-8-14a2 2 0 0 0-3.46 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>'),
-    chevronUp: svg('<path d="m18 15-6-6-6 6"/>'),
-    chevronDown: svg('<path d="m6 9 6 6 6-6"/>'),
-    chevronRight: svg('<path d="m9 18 6-6-6-6"/>'),
-    hardDrive: svg('<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/>')
-  };
-})();
-
-// ---------- 排隊提示：後端單執行緒迴圈，browse／Job／前筆驗證可能占用，超過 1.2 秒顯示提示 ----------
-let slowInflight = 0;
-let slowTimer = null;
-function slowTrackBegin() {
-  slowInflight++;
-  if (!slowTimer) slowTimer = setTimeout(function () { $('slow-hint').classList.remove('hidden'); }, 1200);
-}
-function slowTrackEnd() {
-  slowInflight = Math.max(0, slowInflight - 1);
-  if (slowInflight === 0) {
-    if (slowTimer) { clearTimeout(slowTimer); slowTimer = null; }
-    $('slow-hint').classList.add('hidden');
-  }
-}
-
-async function apiPost(path, body) {
-  slowTrackBegin();
-  try {
-    const res = await fetch(path, {
-      method: 'POST',
-      // X-Toolbox-Request：伺服器要求所有 POST 都帶這個標頭（防止其他網頁偷送請求）
-      headers: { 'Content-Type': 'application/json', 'X-Toolbox-Request': '1' },
-      body: JSON.stringify(body || {})
+  function api(path, body) {
+    var o = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Toolbox-Request': '1' }, body: JSON.stringify(body || {}) };
+    return fetch(path, o).then(function (res) {
+      return res.text().then(function (t) { var j = null; try { j = JSON.parse(t); } catch (e) { } return { status: res.status, ok: res.ok, json: j, text: t }; });
     });
-    const text = await res.text();
-    let json = null;
-    try { json = JSON.parse(text); } catch (e) { /* 非 JSON */ }
-    return { status: res.status, json: json, text: text };
-  } finally {
-    slowTrackEnd();
   }
-}
+  function errText(r) { return (r.json && (r.json.error || r.json.message)) || r.text || ('HTTP ' + r.status); }
 
-// ---------- 功能說明彈視 ----------
-var HELP_TITLES = { sync: '功能說明：本地同步（Repo A -> Repo B）', fetch: '功能說明：Fetch Origin', worktree: '功能說明：Worktree' };
-function helpClose() { $('help-modal').classList.add('hidden'); }
-document.querySelectorAll('.help-btn').forEach(function (btn) {
-  btn.addEventListener('click', function () {
-    document.querySelectorAll('.help-body').forEach(function (b) { b.classList.add('hidden'); });
-    $('help-' + btn.dataset.help).classList.remove('hidden');
-    $('help-title').textContent = HELP_TITLES[btn.dataset.help] || '功能說明';
-    $('help-modal').classList.remove('hidden');
+  /* ================= 頁首：分頁、說明、深淺色 ================= */
+  var pages = tbTabs('#pageTabs', { key: 'grm.page' });
+  $('#pageTabs').addEventListener('tb-tab-change', function (e) { if (e.detail.id === 'pg-log') loadHistory(); });
+  $('#helpBtn').onclick = function () {
+    var cur = pages.current();
+    $$('[data-help]').forEach(function (u) { u.hidden = u.dataset.help !== cur; });
+    $('#helpTitle').textContent = '功能說明：' + ({ 'pg-sync': '本地同步', 'pg-fetch': 'Fetch', 'pg-wt': 'Worktree', 'pg-log': '紀錄' }[cur] || '');
+    tbDialog('#dlgHelp').open();
+  };
+  function syncMode() { var dark = TbTheme.get().resolved === 'dark'; $('#modeBtn').innerHTML = ic(dark ? 'sun' : 'moon'); }
+  $('#modeBtn').onclick = function () { TbTheme.set(TbTheme.get().resolved === 'dark' ? 'light' : 'dark'); syncMode(); };
+  document.addEventListener('tb-theme-change', syncMode);
+  syncMode();
+
+  /* 選資料夾 */
+  function dpFetchDir(path, opts) {
+    return api('/api/browse', { path: path || '', scan: !!opts.scan, depth: opts.depth || 2, limit: opts.limit || 50 })
+      .then(function (r) { return r.json || { error: r.text || '無法讀取' }; });
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('[data-browse]'); if (!b) return;
+    var input = b.dataset.browse === 'row' ? b.closest('.gr-dstrow').querySelector('input') : $(b.dataset.browse);
+    var start = input.value.trim();
+    if (start) { var s = start.replace(/[\\/]+$/, ''); var i = Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/')); if (i > 1) start = s.slice(0, i); }
+    TbDirPicker.open({ start: start, dirsOnly: b.dataset.dirsOnly === '1', fetchDir: dpFetchDir, recentKey: 'grm.repo' }).then(function (p) {
+      if (!p) return;
+      input.value = p;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
   });
-});
-$('help-close').addEventListener('click', helpClose);
-$('help-ok').addEventListener('click', helpClose);
-$('help-modal').addEventListener('click', function (ev) { if (ev.target === this) helpClose(); });
 
-// ---------- 主題（ui-kit 3.0：tb-theme.js 負責套用與記憶；Hub 嵌入時由網址與 postMessage 控制） ----------
-(function initTheme() {
-  const btn = $('theme-toggle');
-  if (!window.TbTheme) return;
-  const LABEL = { light: '淺色', dark: '深色', system: '跟隨系統' };
-  const ICON = { light: 'sun', dark: 'moon', system: 'monitor' };
-  function paint() {
-    const { mode } = TbTheme.get();
-    btn.innerHTML = window.TbIcons ? TbIcons.svg(ICON[mode], { anim: 'wiggle' }) : LABEL[mode];
-    btn.title = '主題：' + LABEL[mode] + '（點一下切換）';
-    btn.setAttribute('aria-label', btn.title);
+  /* ================= 服務狀態＋執行中工作 ================= */
+  var ST = { active: null, ok: null, watchers: {} };
+  var KIND = { 'sync-apply': '同步', 'sync-preview': '預覽', fetch: 'Fetch', worktree: 'Worktree' };
+  function pct(j) { return j && j.total ? Math.min(100, Math.round(j.done * 100 / j.total)) : null; }
+  function pollState() {
+    api('/api/state').then(function (r) {
+      if (!r.json) throw new Error('bad');
+      setSvc(true);
+      var was = ST.active;
+      ST.active = r.json.activeJob || null;
+      paintActive();
+      if (ST.active && ST.active.kind !== 'sync-preview' && !ST.watchers[ST.active.id]) watchJob(ST.active.id, ST.active.kind);
+      if (was && !ST.active) onIdle();
+    }).catch(function (e) { if (e && e.message !== 'bad' && !(e instanceof TypeError && /fetch/i.test(e.message))) console.error(e); setSvc(false); }).then(function () {
+      setTimeout(pollState, ST.active ? 400 : 1500);
+    });
   }
-  paint();
-  document.addEventListener('tb-theme-change', paint);
-  btn.addEventListener('click', function () {
-    const { modes } = TbTheme;
-    TbTheme.set(modes[(modes.indexOf(TbTheme.get().mode) + 1) % modes.length]);
-  });
-})();
-
-// ---------- 分頁 ----------
-const TAB_STORAGE_KEY = 'grm.tab.v1';
-function activateTab(name) {
-  const btn = document.querySelector('.tabs .tb-tab[data-tab="' + name + '"]');
-  const section = $('tab-' + name);
-  if (!btn || !section) return;
-  document.querySelectorAll('.tabs .tb-tab').forEach(function (b) { b.classList.remove('is-active'); });
-  document.querySelectorAll('main .tab').forEach(function (s) { s.classList.remove('active'); });
-  btn.classList.add('is-active');
-  section.classList.add('active');
-  document.body.dataset.tab = name;   // 控制 tabs 列右側功能說明鈕的顯示
-}
-document.querySelectorAll('.tabs .tb-tab').forEach(function (btn) {
-  btn.addEventListener('click', function () {
-    activateTab(btn.dataset.tab);
-    try { localStorage.setItem(TAB_STORAGE_KEY, btn.dataset.tab); } catch (e) { }
-  });
-});
-// 重整後回到上次使用的分頁
-try {
-  const lastTab = localStorage.getItem(TAB_STORAGE_KEY);
-  if (lastTab) activateTab(lastTab);
-} catch (e) { }
-
-// ---------- Job log 自動捲動偏好（重整後保留） ----------
-const AUTOSCROLL_STORAGE_KEY = 'grm.job-autoscroll.v1';
-try {
-  if (localStorage.getItem(AUTOSCROLL_STORAGE_KEY) !== null) {
-    $('job-autoscroll').checked = localStorage.getItem(AUTOSCROLL_STORAGE_KEY) === '1';
+  function setSvc(ok) {
+    if (ST.ok === ok) return;
+    ST.ok = ok;
+    $('#svcDot').className = 'tb-dot ' + (ok ? 'tb-dot--ok' : 'tb-dot--danger');
+    $('#svcTxt').textContent = ok ? '服務正常' : '服務沒有回應';
+    $('#svc').title = ok ? '背景服務 ' + location.host : '連不到背景服務，請重新啟動工具';
   }
-} catch (e) { }
-$('job-autoscroll').addEventListener('change', function () {
-  try { localStorage.setItem(AUTOSCROLL_STORAGE_KEY, this.checked ? '1' : '0'); } catch (e) { }
-});
-
-// ---------- 伺服器等狀態 ----------
-async function pollState() {
-  const badge = $('server-state');
-  let label;
-  let tone;
-  try {
-    const res = await fetch('/api/state');
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const s = await res.json();
-    $('server-port').textContent = '本機服務 port ' + s.port;
-    tone = 'warn';
-    if (s.busy) label = '忙碌（Job #' + s.activeJobId + '）';
-    else if (s.subInitBusy) label = 'Submodule 初始化中';
-    else if (s.activeValidations) label = '連線正常（驗證 ' + s.activeValidations + ' 筆）';
-    else { label = '連線正常'; tone = 'ok'; }
-  } catch (e) {
-    label = '伺服器未回應';
-    tone = 'danger';
-  }
-  if (badge.textContent !== label) badge.textContent = label;
-  badge.className = 'tb-badge tb-badge--' + tone;
-}
-setInterval(pollState, 3000);
-pollState();
-
-// ---------- Job 面板 ----------
-let currentJob = null;
-let logCursor = 0;
-let pollTimer = null;
-
-function jobTitle(kind) {
-  return { 'sync-preview': '預覽差異', 'sync-apply': '執行同步', fetch: 'Fetch Origin', worktree: '建立 Worktree' }[kind] || kind;
-}
-
-function resultText(j) {
-  const r = j.result;
-  if (!r) return '';
-  if (j.kind === 'sync-preview') return '預覽完成：共 ' + (r.totalAdd + r.totalUpdate) + ' 筆異動（下方表格）';
-  if (j.kind === 'sync-apply') {
-    let t = '已套用 ' + (r.applied || 0) + ' 筆 Ref';
-    if (r.conflictSkipped) t += '；衝突略過 ' + r.conflictSkipped + ' 筆';
-    if (r.conflicts && r.conflicts.length) t += '\n衝突明細：\n  ' + r.conflicts.slice(0, 20).join('\n  ');
-    if (r.skippedSubmodules && r.skippedSubmodules.length) t += '\n跳過的 Submodule：\n  ' + r.skippedSubmodules.join('\n  ');
-    if (r.failed && r.failed.length) t += '\n失敗：\n  ' + r.failed.join('\n  ');
-    return t;
-  }
-  if (j.kind === 'fetch') {
-    let t = '完成 ' + j.done + '/' + j.total + ' 個 Repo';
-    if (r.failed && r.failed.length) t += '\n失敗：\n  ' + r.failed.join('\n  ');
-    return t;
-  }
-  if (j.kind === 'worktree') return '已建立 Worktree：' + (r.target || '') + '\nBranch：' + (r.branch || '');
-  return '';
-}
-
-function showJobPanel() {
-  $('job-panel').classList.remove('collapsed');
-  $('job-dot').classList.add('hidden');
-}
-
-// ---------- 面板徽章狀態機 ----------
-// 一般單一工作：待機 -> 等待指令中（送出/驗證中）-> 進行中 -> 完成/失敗。
-// 一鍵同步跨「預覽＋套用」兩個工作：jobFlow=true 期間單個工作 Done 不寫「完成」，
-// 改寫「等待指令中」，整個流程真正結束才落終態（pollJob 與 oneclick finally 合力）。
-let jobFlow = false;
-let flowLastState = null;   // 本流程最後一個結束工作的狀態（Done/Failed），供流程收尾決定徽章
-function setJobBadge(text, cls) {
-  const st = $('job-state');
-  st.textContent = text;
-  st.className = 'badge ' + cls;
-  // 小圓點只在寫入終態且面板收合時亮；進入任何非終態代表新工作開始，先滅掉舊圓點
-  if (cls !== 'ok' && cls !== 'err') { $('job-dot').classList.add('hidden'); return; }
-  if ($('job-panel').classList.contains('collapsed')) $('job-dot').classList.remove('hidden');
-}
-
-// ---------- Log 自動捲動 ----------
-// 注意：真正的捲動容器是 #job-body（overflow:auto），#job-log（pre）本身不會捲動。
-function logNearBottom() {
-  const body = $('job-body');
-  // 面板收合（或尚未排版）時 clientHeight=0，一律視為「已在底部」，避免誤判成「往上翻」
-  if ($('job-panel').classList.contains('collapsed') || body.clientHeight === 0) return true;
-  return body.scrollHeight - body.scrollTop - body.clientHeight < 40;
-}
-function scrollLogToBottom() {
-  const body = $('job-body');
-  body.scrollTop = body.scrollHeight;
-  $('job-latest').classList.add('hidden');
-}
-$('job-body').addEventListener('scroll', function () {
-  if (logNearBottom()) $('job-latest').classList.add('hidden');
-});
-$('job-latest').addEventListener('click', function (ev) {
-  ev.stopPropagation();
-  scrollLogToBottom();
-});
-
-// watchJob 回傳 Promise：工作結束（Done/Failed）時以最終 job 物件 resolve（一鍵同步需要串接）
-let jobWaiters = {};
-let viewMode = 'live';          // 'live' 即時追蹤 | 'hist' 歷史唯讀瀏覽
-let lastWatchedJobId = null;    // 最近一次追蹤的工作（返回即時時重現）
-let pollGen = 0;                // poll 代數：切換追蹤/進出歷史時 ++，作廢進行中的遲到回應
-let histReqSeq = 0;             // 歷史彈窗/歷史 log 請求序，快速連點只採最新一次
-
-// 頁面重整（或 Hub 重新載入 iframe）後自動續追進行中的工作：
-// 用 localStorage 記下正在追蹤的 job id，重新啟動時探測其狀態（見檔案末尾 reattachJob）
-const WATCH_STORAGE_KEY = 'grm.watch.v1';
-function rememberWatch(jobId) {
-  try { localStorage.setItem(WATCH_STORAGE_KEY, String(jobId)); } catch (e) { }
-}
-function forgetWatch(jobId) {
-  try {
-    if (jobId == null || localStorage.getItem(WATCH_STORAGE_KEY) === String(jobId)) {
-      localStorage.removeItem(WATCH_STORAGE_KEY);
+  function paintActive() {
+    var a = ST.active, show = a && a.kind !== 'sync-preview';
+    $('#runPill').hidden = !show;
+    if (show) {
+      var p = pct(a);
+      $('#runPillTxt').textContent = (KIND[a.kind] || a.kind) + '中' + (p != null ? ' ' + p + '%' : '');
     }
-  } catch (e) { }
-}
+    var applying = a && a.kind === 'sync-apply', fetching = a && a.kind === 'fetch';
+    progress('#dockProg', '#dockBar', '#dockProgTxt', applying ? a : null);
+    progress('#fetchProg', '#fetchBar', '#fetchProgTxt', fetching ? a : null);
+    $('#applyBtn').hidden = applying; $('#stopBtn').hidden = !applying;
+    $('#fetchBtn').hidden = fetching; $('#fetchStop').hidden = !fetching;
+    var busyOther = a && a.kind !== 'sync-preview';
+    $('#previewBtn').disabled = !!busyOther;
+    if (busyOther) $('#applyBtn').disabled = true; else Sync.paintDock();
+    paintFetchBtn(); paintWtBtn();
+    if (LOG.sel) { if (a && a.kind !== 'sync-preview' && !LOG.userPicked && LOG.sel !== a.id && pages.current() === 'pg-log') { renderJobs(); pickJob(a.id); } else paintDetailHead(); }
+  }
+  function progress(box, bar, txt, a) {
+    $(box).hidden = !a; if (!a) return;
+    var p = pct(a);
+    $(bar).style.width = (p == null ? 5 : Math.max(3, p)) + '%';
+    $(txt).textContent = (a.phase || '執行中') + (a.total ? '（' + a.done + '／' + a.total + '）' : '');
+  }
+  $('#runPill').onclick = function () { pages.select('pg-log'); if (ST.active) { LOG.userPicked = false; renderJobs(); pickJob(ST.active.id); } };
+  function cancelJob(id) {
+    return api('/api/jobs/cancel', { id: id }).then(function (r) { if (!r.ok) tbToast(errText(r), { kind: 'warn' }); });
+  }
+  $('#stopBtn').onclick = $('#fetchStop').onclick = $('#jdStop').onclick = function () {
+    if (!ST.active) return;
+    tbConfirm({ title: '停止工作', message: '停止目前的' + (KIND[ST.active.kind] || '工作') + '？已經寫入的 ref 不會還原。', accept: '停止', danger: true })
+      .then(function (ok) { if (ok && ST.active) cancelJob(ST.active.id); });
+  };
 
-function watchJob(jobId) {
-  if (viewMode === 'hist') exitHistView();   // 新工作進來：自動退出歷史瀏覽
-  pollGen++;
-  currentJob = jobId;
-  lastWatchedJobId = jobId;
-  rememberWatch(jobId);
-  logCursor = 0;
-  polling = false;
-  $('job-log').textContent = '';
-  $('job-latest').classList.add('hidden');
-  $('job-result').classList.add('hidden');
-  $('job-title').textContent = '工作面板';
-  setJobBadge('進行中', 'busy');   // 立即清掉上一輪殘留徽章；面板展開與否由使用者決定，不再自動展開
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(pollJob, 600);
-  pollJob();
-  return new Promise(function (resolve) { jobWaiters[jobId] = resolve; });
-}
+  /* 等工作結束（重整頁面也會從 /api/state 接回來） */
+  function watchJob(id, kind) {
+    if (ST.watchers[id]) return;
+    ST.watchers[id] = true;
+    (function tick() {
+      api('/api/jobs?id=' + id + '&cursor=2147483647').then(function (r) {
+        if (r.status === 404) { finishJob({ id: id, kind: kind, state: 'Interrupted', error: '服務重新啟動，工作中斷' }); return; }
+        var j = r.json;
+        if (!j || j.state === 'Running') { setTimeout(tick, 400); return; }
+        finishJob(j);
+      }).catch(function () { setTimeout(tick, 1500); });
+    })();
+  }
+  function finishJob(j) {
+    delete ST.watchers[j.id];
+    var res = j.result || {};
+    if (j.kind === 'sync-apply') {
+      if (res.stale || j.error === 'planStale') tbToast('預覽之後 Repo 有變動，這次沒有套用，已重新預覽', { kind: 'warn' });
+      else if (j.state === 'Done') tbToast('同步完成：套用 ' + fmtN(res.applied) + ' 筆' + (res.failed && res.failed.length ? '，失敗 ' + res.failed.length + ' 筆' : ''), { kind: res.failed && res.failed.length ? 'warn' : 'ok' });
+      else jobEndToast(j);
+      Sync.refresh(true);
+    } else if (j.kind === 'fetch') {
+      if (j.state === 'Done') tbToast('Fetch 完成：' + fmtN(res.targets) + ' 個 Repo' + (res.failed && res.failed.length ? '，失敗 ' + res.failed.length + ' 個' : ''), { kind: res.failed && res.failed.length ? 'warn' : 'ok' });
+      else jobEndToast(j);
+      Sync.refresh(true); Fetch.validate();
+    } else if (j.kind === 'worktree') {
+      if (j.state === 'Done') tbToast('已建立 ' + (res.target || 'Worktree'), { kind: 'ok' });
+      else jobEndToast(j);
+      Wt.check();
+    }
+    loadHistory();
+  }
+  function jobEndToast(j) {
+    var what = KIND[j.kind] || '工作';
+    if (j.state === 'Cancelled') tbToast(what + '已停止', { kind: 'warn' });
+    else if (j.state === 'Interrupted') tbToast(what + '中斷：' + (j.error || ''), { kind: 'warn' });
+    else tbToast(what + '失敗：' + (j.error || '看紀錄頁的 Log'), { kind: 'danger', action: { label: '看 Log', onClick: function () { pages.select('pg-log'); pickJob(j.id); } } });
+  }
+  function onIdle() { if (Sync.wantPreview) Sync.schedulePreview(0); }
 
-let polling = false;   // 防重入：伺服器忙碌時回應變慢，避免兩次 pollJob 交錯 append 同一批 log
-async function pollJob() {
-  if (!currentJob || polling) return;
-  const gen = pollGen;
-  polling = true;
-  try {
-    const res = await fetch('/api/jobs?id=' + currentJob + '&cursor=' + logCursor);
-    if (gen !== pollGen) return;   // 等待期間已切換追蹤或進入歷史：丟棄回應
-    if (!res.ok) return;
-    const j = await res.json();
-    if (gen !== pollGen || currentJob !== j.id) return;   // 已切到別的工作，丟棄遲到的回應
-    // 歷史瀏覽中：徽章與進度仍屬即時工作、背景照常更新；標題與 log 顯示歷史內容，不動
-    if (viewMode === 'live') {
-      $('job-title').textContent = '#' + j.id + ' ' + jobTitle(j.kind);
-      if (j.log && j.log.length) {
-        const stick = $('job-autoscroll').checked && logNearBottom();
-        j.log.forEach(function (l) { $('job-log').textContent += l.m + '\n'; });
-        if (stick) {
-          scrollLogToBottom();
-        } else if ($('job-autoscroll').checked) {
-          // 使用者往上翻舊 log：不硬拉捲動，改顯示「到最新」按鈕
-          $('job-latest').classList.remove('hidden');
-        }
+  /* 送出工作：忙碌時如果只是自動預覽在跑，先停掉預覽再送 */
+  function startJob(path, body) {
+    return api(path, body).then(function (r) {
+      if (r.status === 409 && ST.active && ST.active.kind === 'sync-preview') {
+        return cancelJob(ST.active.id).then(function () { return api(path, body); });
       }
-    }
-    logCursor = j.next;
-    $('job-progress').max = Math.max(j.total, 1);
-    $('job-progress').value = j.done;
-    if (j.state === 'Running') { setJobBadge('進行中', 'busy'); }
-    if (j.state === 'Done') {
-      // flowLastState 只認同步流程的兩種工作：其他 kind 即使插在中途結束也不影響流程終態
-      if (j.kind === 'sync-preview' || j.kind === 'sync-apply') flowLastState = 'Done';
-      // 一鍵同步中途：還有一個工作要接續，先顯示「等待指令中」，終態留給流程結尾
-      if (jobFlow) setJobBadge('等待指令中', 'busy'); else setJobBadge('完成', 'ok');
-      finishJob(j);
-    }
-    if (j.state === 'Failed') {
-      if (j.kind === 'sync-preview' || j.kind === 'sync-apply') { flowLastState = 'Failed'; jobFlow = false; }
-      setJobBadge('失敗', 'err'); finishJob(j);
-    }
-  } catch (e) { /* 暫時斷線，下一輪再試 */ }
-  finally { polling = false; }
-}
-
-function finishJob(j) {
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  currentJob = null;
-  forgetWatch(j.id);   // 工作已結束：不再需要重整後續追
-  if (j.kind === 'sync-apply') {
-    // 套用結束（含重整還原的「套用進行中…」文字）：改寫成明確終態，避免卡在進行中字樣
-    const ab = $('sync-apply');
-    if (ab.disabled && (ab.textContent === '套用進行中…' || ab.textContent.indexOf('本輪') === 0)) {
-      ab.textContent = j.state === 'Done' ? '本輪已套用；最新差異請重新預覽' : '本輪套用失敗；請重新預覽後再執行';
-    }
-    // 套用成功：自動重掃一輪預覽讓表格直接顯示同步後的最新差異（一鍵流程內自己掃，
-    // 歷史瀏覽中不打擾；Failed 不掃，保留錯誤畫面）。
-    if (j.state === 'Done' && viewMode === 'live' && !oneclickRunning) {
-      scheduleAutoRepreview();
-    }
-  }
-  const box = $('job-result');
-  const t = resultText(j);
-  if (t && viewMode === 'live') { box.textContent = t; box.classList.remove('hidden'); }
-  if (viewMode === 'hist') $('job-progress').style.visibility = 'hidden';   // 工作已結束：歷史視圖不留進度列
-  if (j.kind === 'sync-preview' && j.state === 'Done' && j.result) {
-    renderPreview(j.id, j.result);
-  }
-  const w = jobWaiters[j.id];
-  if (w) { delete jobWaiters[j.id]; w(j); }
-}
-
-$('job-head').addEventListener('click', function (ev) {
-  if (ev.target.tagName === 'PROGRESS' || ev.target.closest('progress')) return;
-  if (ev.target.closest('.autoscroll-chk') || ev.target.closest('label')) return;   // 點自動捲動開關不收合面板
-  if (ev.target.closest('#job-history') || ev.target.closest('#job-live')) return;  // 歷史／返回按鈕不觸發收合
-  const panel = $('job-panel');
-  panel.classList.toggle('collapsed');
-  $('job-toggle').innerHTML = panel.classList.contains('collapsed') ? ICONS.chevronUp : ICONS.chevronDown;
-  if (!panel.classList.contains('collapsed')) $('job-dot').classList.add('hidden');   // 展開即視為已看過結果
-  // 展開時補捲一次：收合期間 append 的 log 不會觸發視覺捲動
-  if (!panel.classList.contains('collapsed') && $('job-autoscroll').checked) scrollLogToBottom();
-});
-
-// ---------- Log 面板高度拖拉 ----------
-(function initResizer() {
-  const panel = $('job-panel');
-  const grip = $('job-resizer');
-  const KEY = 'grm.jobH';
-  function clampH(px) { return Math.max(120, Math.min(px, Math.round(window.innerHeight * 0.8))); }
-  function applyH(px) {
-    if (px == null) panel.style.removeProperty('--job-h');
-    else panel.style.setProperty('--job-h', clampH(px) + 'px');
-  }
-  function currentH() {
-    const v = parseFloat(getComputedStyle($('job-body')).height);
-    return (v > 0 && !isNaN(v)) ? v : 260;
-  }
-  const saved = parseInt(localStorage.getItem(KEY), 10);
-  if (saved > 0) applyH(saved);
-  let dragging = false, startY = 0, startH = 0;
-  function onMove(ev) {
-    if (!dragging) return;
-    applyH(startH + (startY - ev.clientY));   // 往上拖＝變高
-  }
-  function onUp() {
-    if (!dragging) return;
-    dragging = false;
-    grip.classList.remove('dragging');
-    document.body.classList.remove('resizing');
-    document.removeEventListener('mousemove', onMove);
-    document.removeEventListener('mouseup', onUp);
-    localStorage.setItem(KEY, String(Math.round(currentH())));
-  }
-  grip.addEventListener('mousedown', function (ev) {
-    ev.preventDefault();
-    dragging = true;
-    startY = ev.clientY;
-    startH = currentH();
-    grip.classList.add('dragging');
-    document.body.classList.add('resizing');
-    document.addEventListener('mousemove', onMove);
-    document.addEventListener('mouseup', onUp);
-  });
-  grip.addEventListener('dblclick', function () {   // 雙擊還原預設高度
-    localStorage.removeItem(KEY);
-    applyH(null);
-  });
-  window.addEventListener('resize', function () {   // 視窗變小時重新夾限
-    if (panel.style.getPropertyValue('--job-h')) applyH(currentH());
-  });
-})();
-
-// ---------- 歷史紀錄 ----------
-const HIST_KINDS = { 'sync-preview': '預覽', 'sync-apply': '套用', fetch: 'Fetch', worktree: 'Worktree' };
-
-function histSummaryText(it) {
-  const parts = [];
-  if (it.kind === 'sync-preview') {
-    parts.push('新增 ' + (it.totalAdd || 0) + '、更新 ' + (it.totalUpdate || 0) + '、衝突略過 ' + (it.totalConflict || 0));
-  } else if (it.kind === 'sync-apply') {
-    parts.push('套用 ' + (it.applied || 0) + ' 筆');
-    if (it.failedCount) parts.push('失敗 ' + it.failedCount);
-    if (it.conflictSkipped) parts.push('衝突略過 ' + it.conflictSkipped);
-    if (it.skippedCount) parts.push('跳過 Submodule ' + it.skippedCount);
-  } else if (it.kind === 'fetch') {
-    parts.push('Repo ' + (it.targets || 0) + ' 個');
-    if (it.failedCount) parts.push('失敗 ' + it.failedCount);
-  } else if (it.kind === 'worktree') {
-    if (it.target) parts.push(it.target);
-    if (it.branch) parts.push('Branch：' + it.branch);
-  }
-  if (it.error) parts.push('錯誤：' + it.error);
-  return parts.join('　');
-}
-
-function histMetaTitle(it) {
-  const m = it.meta || {};
-  if (it.kind === 'fetch') return (m.repoA || '') + (m.repoB ? '\nB：' + m.repoB : '');
-  if (it.kind === 'worktree') return (m.source || '') + '\nBranch：' + (m.branch || '');
-  let t = m.src || '';
-  (m.dsts || []).forEach(function (d) { t += '\n-> ' + d; });
-  return t;
-}
-
-function histLoad() {
-  const seq = ++histReqSeq;
-  const list = $('hist-list');
-  list.innerHTML = '<div class="fm-empty">載入中…</div>';
-  fetch('/api/jobs/history').then(function (res) { return res.json(); }).then(function (d) {
-    if (seq !== histReqSeq) return;   // 快速連點：只採最新一次回應
-    const items = (d && d.items) || [];
-    list.innerHTML = '';
-    if (!items.length) { list.innerHTML = '<div class="fm-empty">尚未有結束的工作紀錄。</div>'; return; }
-    items.forEach(function (it) {
-      const div = document.createElement('div');
-      div.className = 'hist-item';
-      div.title = histMetaTitle(it);
-      const stCls = it.state === 'Done' ? 'ok' : (it.state === 'Failed' ? 'err' : 'idle');
-      const stTxt = it.state === 'Done' ? '完成' : (it.state === 'Failed' ? '失敗' : it.state);
-      div.innerHTML =
-        '<span class="hist-id">#' + it.id + '</span>' +
-        '<span class="hist-kind">' + esc(HIST_KINDS[it.kind] || it.kind) + '</span>' +
-        '<span class="badge hist-badge ' + stCls + '">' + stTxt + '</span>' +
-        '<span class="hist-when">' + esc(String(it.endedAt || '').slice(5)) + '</span>' +
-        '<span class="hist-sum" style="grid-column:2/-1">' + esc(histSummaryText(it)) + '</span>';
-      div.addEventListener('click', function () {
-        if (enterHistView(it.id)) histClose();
-      });
-      list.appendChild(div);
+      return r;
+    }).then(function (r) {
+      if (r.status === 409) { tbToast(/SUBINIT/.test(r.text) ? 'Submodule 初始化還在進行，請稍候' : '還有工作在跑，請等它結束', { kind: 'warn' }); return null; }
+      if (!r.ok || !r.json || !r.json.jobId) { if (!(r.json && r.json.error === 'planStale')) tbToast(errText(r), { kind: 'danger' }); return r.json && r.json.error === 'planStale' ? r.json : null; }
+      ST.active = { id: r.json.jobId, kind: path.indexOf('apply') > 0 ? 'sync-apply' : path.indexOf('fetch') > 0 ? 'fetch' : 'worktree', done: 0, total: 0, phase: '啟動中' };
+      paintActive();
+      watchJob(r.json.jobId, ST.active.kind);
+      return r.json;
     });
-  }).catch(function () {
-    if (seq !== histReqSeq) return;
-    list.innerHTML = '<div class="fm-empty">讀取歷史紀錄失敗（伺服器未回應）。</div>';
-  });
-}
-function histOpen() { $('hist-modal').classList.remove('hidden'); histLoad(); }
-function histClose() { $('hist-modal').classList.add('hidden'); }
-$('job-history').addEventListener('click', function (ev) { ev.stopPropagation(); histOpen(); });
-$('hist-close').addEventListener('click', histClose);
-$('hist-refresh').addEventListener('click', histLoad);
-$('hist-modal').addEventListener('click', function (ev) { if (ev.target === this) histClose(); });
-
-// 歷史唯讀瀏覽：即時工作照常背景 poll（徽章／進度持續更新，一鍵同步的 await 不受影響），
-// 面板改顯示該筆歷史 log；歷史狀態寫進標題，徽章保留給即時工作。
-function enterHistView(id) {
-  viewMode = 'hist';   // pollJob 依此旗跳過標題/log 寫入
-  const seq = ++histReqSeq;
-  fetch('/api/jobs/history/log?id=' + encodeURIComponent(id)).then(function (res) {
-    if (!res.ok) return res.text().then(function (t) { throw new Error(t || ('HTTP ' + res.status)); });
-    return res.json();
-  }).then(function (h) {
-    if (viewMode !== 'hist' || seq !== histReqSeq) return;
-    $('job-log').textContent = (h.log || []).join('\n');
-    const stTxt = h.state === 'Done' ? '完成' : (h.state === 'Failed' ? '失敗' : h.state);
-    $('job-title').textContent = '歷史 #' + h.id + ' ' + jobTitle(h.kind) + '（' + stTxt + '）';
-    // 進度列屬於即時工作：有工作在跑就照顯示，沒有才用 visibility 收起（保留版面空間不跳位）
-    $('job-progress').style.visibility = (currentJob != null) ? '' : 'hidden';
-    $('job-latest').classList.add('hidden');
-    $('job-result').classList.add('hidden');
-    $('job-body').classList.add('hist-view');
-    $('job-live').classList.remove('ghost');
-    showJobPanel();
-    $('job-body').scrollTop = 0;
-  }).catch(function (e) {
-    if (seq !== histReqSeq) return;
-    alert('讀取歷史 Log 失敗：' + e.message);
-    exitHistView();
-  });
-  return true;
-}
-$('job-live').addEventListener('click', function (ev) { ev.stopPropagation(); exitHistView(); });
-
-function exitHistView() {
-  if (viewMode !== 'hist') return;
-  viewMode = 'live';
-  pollGen++;
-  $('job-body').classList.remove('hist-view');
-  $('job-live').classList.add('ghost');
-  $('job-progress').style.visibility = '';
-  const id = (currentJob != null) ? currentJob : lastWatchedJobId;
-  if (id == null) {
-    $('job-log').textContent = '';
-    $('job-title').textContent = '工作面板';
-    return;
   }
-  // 重抓整份 log 與狀態；若該工作還在跑則繼續 poll
-  currentJob = id;
-  logCursor = 0;
-  $('job-log').textContent = '';
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(pollJob, 600);
-  pollJob();
-}
 
-// ---------- Repo 驗證燈 ----------
-// 燈嵌入路徑框右內緣：空=未驗證、轉圈=驗證中、綠勾=通過（點綠勾展開明細）、紅叉=失敗（錯誤顯示於框下）。
-// 觸發時機：Enter、blur（路徑與上次驗證值不同才驗）、選資料夾完成。打字途中一律不發請求。
-var VB_SPIN = '<svg class="ic spin" viewBox="0 0 24 24" width="15" height="15"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>';
+  /* ================= 本地同步 ================= */
+  var Sync = (function () {
+    var src = $('#syncSrc');
+    var dsts = [''];          // 目的 Repo 路徑（畫面上的列）
+    var val = null;           // 最近一次驗證結果 { src, rows:[{path, summary, sameCommonDir, originMatch}] }
+    var valSeq = 0, validating = false;
+    var subsAll = [];         // A 的 Submodule [{path, initialized}]
+    var subSel = null;        // null＝全選；否則 Set（小寫路徑）
+    var pv = null;            // 目前有效的預覽 { jobId, key, body, result, at }
+    var pvRun = null;         // 正在跑的預覽 { id, key }
+    var pvErr = null, pvTimer = null;
+    var api_ = {};
 
-function vbSetStatus(input, status, opts) {
-  const s = input._vb;
-  s.status = status;
-  if (opts) {
-    if ('path' in opts) s.path = opts.path;
-    if ('summary' in opts) s.summary = opts.summary;
-    if ('err' in opts) s.err = opts.err;
-    if ('extra' in opts) s.extra = opts.extra;
-  }
-  vbRender(input);
-}
-
-function vbDetailHtml(summary) {
-  const sm = summary.submodules || { total: 0, initialized: 0 };
-  let line = '分支: ' + esc(summary.branch) + '　origin: ' + esc(summary.origin || '(無)') + '\n';
-  line += '未提交變更: ' + summary.dirty + ' 檔　Submodule: ' + sm.initialized + '/' + sm.total + ' 已初始化';
-  return line;
-}
-
-function vbRender(input) {
-  const s = input._vb;
-  if (!s) return;
-  const b = s.btn;
-  b.classList.remove('hidden', 'ok', 'bad', 'busy');
-  b.title = '';
-  const v = input.value.trim();
-  const dirty = v !== s.path;   // 打字中：路徑與已驗證值不同
-  if (!v || s.status === 'empty') {
-    // 空白路徑：不顯示燈，明細清空
-    b.classList.add('hidden');
-    b.innerHTML = '';
-    if (s.sumEl) s.sumEl.innerHTML = '';
-    return;
-  }
-  if (s.status === 'ok' && dirty) {
-    // 改了路徑尚未重新驗證：先把綠燈收掉，避免誤導；明細收合，只留 origin 警告
-    b.classList.add('hidden');
-    b.innerHTML = '';
-    vbPaintSummary(input);
-    return;
-  }
-  if (s.status === 'checking') {
-    b.classList.add('busy'); b.innerHTML = VB_SPIN; b.title = '驗證中…';
-    return;   // 保留舊明細
-  }
-  if (s.status === 'ok') {
-    b.classList.remove('hidden'); b.classList.add('ok'); b.innerHTML = ICONS.check;
-    b.title = s.expanded ? '收合 Repo 明細' : '展開 Repo 明細';
-    vbPaintSummary(input);
-    return;
-  }
-  if (s.status === 'bad') {
-    b.classList.remove('hidden'); b.classList.add('bad'); b.innerHTML = ICONS.x;
-    b.title = '驗證失敗：' + s.err;
-    if (s.sumEl) s.sumEl.innerHTML = '<span class="bad">' + ICONS.x + ' ' + esc(s.err) + '</span>';
-  }
-}
-
-// 明細預設收合：只保留額外警告（origin 不同等同步行訊）；點綠勾展開四行明細
-function vbPaintSummary(input) {
-  const s = input._vb;
-  if (!s.sumEl) return;
-  if (s.expanded && s.summary) {
-    s.sumEl.innerHTML = vbDetailHtml(s.summary) + (s.extra || '');
-  } else {
-    s.sumEl.innerHTML = s.extra || '';
-  }
-}
-
-// group: 'sync-src'（驗證時連同所有目的 Repo 一次更新）| 'sync-dst' | 'plain'
-function vbAttach(input, group, sumEl) {
-  const host = input.closest('.input-row') || input.closest('.dst-row');
-  if (!host) return;
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'vb hidden';
-  btn.addEventListener('click', function (ev) {
-    ev.preventDefault();
-    ev.stopPropagation();
-    const s = input._vb;
-    if (s && s.status === 'ok') {
-      s.expanded = !s.expanded;
-      vbRender(input);
-    } else if (s && s.status === 'bad') {
-      vbValidate(input);   // 紅燈時點燈＝重試
+    /* ---- 目的 Repo 列 ---- */
+    function rowState(i) {
+      var p = dsts[i].trim();
+      if (!p) return { st: 'empty', note: '填路徑後自動驗證並預覽' };
+      var r = val && val.byPath[normPath(p)];
+      if (!r || validating && !r.fresh) return { st: 'busy', note: '驗證中…' };
+      if (r.dup) return { st: 'bad', note: '和上面重複' };
+      var s = r.summary || {};
+      if (!s.ok) return { st: 'bad', note: s.error || '無法讀取' };
+      if (r.sameAsSrc) return { st: 'bad', note: '和 A 是同一個資料夾' };
+      if (r.sameCommonDir) return { st: 'bad', note: '和 A 是同一個 Repository（worktree），不需要同步' };
+      var head = (s.branch || '') + (s.head ? ' · ' + s.head : '');
+      if ($('#optOrigin').checked && r.originMatch === false) return { st: 'warn', note: 'origin 是 ' + (s.origin || '（沒有設定）') + '，和 A 不同', force: true };
+      return { st: 'ok', note: head + ' · ' + (s.origin ? '同一個 origin' : '沒有 origin') };
     }
-  });
-  input.insertAdjacentElement('afterend', btn);
-  input._vb = { status: 'empty', path: null, summary: null, err: '', extra: '', expanded: false, btn: btn, sumEl: sumEl || null, group: group || 'plain' };
-  const s = input._vb;
-  input.addEventListener('input', function () { vbRender(input); });   // 只重畫燈(髒->藏燈)，不發請求
-  input.addEventListener('keydown', function (ev) {
-    if (ev.key === 'Enter') {
-      ev.preventDefault();
-      if (s.blurTimer) { clearTimeout(s.blurTimer); s.blurTimer = null; }   // Enter 立即驗證，取消待觸發的 debounce
-      vbValidate(input, true);   // Enter＝強制重驗（外部改過 Repo 狀態時不需改路徑繞快取）
-    }
-  });
-  input.addEventListener('blur', function () {
-    const v = input.value.trim();
-    if (!v) { if (s.status !== 'empty') vbSetStatus(input, 'empty', { path: null }); return; }
-    if (v !== s.path) {
-      // 300ms debounce：連續在多個輸入框間跳焦點時，穩定後的框才發驗證
-      if (s.blurTimer) clearTimeout(s.blurTimer);
-      s.blurTimer = setTimeout(function () { s.blurTimer = null; vbValidate(input); }, 300);
-    }
-  });
-}
-
-function vbSrcSummary() {   // 來源框的 summary JSON 快取（供 dst 燈比對 origin）
-  const s = $('sync-src')._vb;
-  return (s && s.status === 'ok') ? s.summary : null;
-}
-
-// snap：送出請求時的 dstRowsWithInputs() 快照。回應抵達時必須確認該列
-// 仍存在且路徑未被改動，才把結果套到燈上（避免舊結果套到新值／錯列）。
-function vbGroupResult(json, snap) {
-  (json.dsts || []).forEach(function (d, i) {
-    const row = (snap || [])[i];
-    if (!row) return;
-    const inp = row.input;
-    if (!inp.isConnected || inp.value.trim() !== row.path) return;   // 列已刪或已改值：這筆結果作廢
-    const ok = !!(d.summary && d.summary.ok);
-    let extra = '';
-    if (d.sameCommonDir === true) extra = '\n<span class="warn">' + ICONS.alert + ' 與 A 共用同一個 Git Repository（Worktree），同步沒有意義</span>';
-    else if (d.originMatch === false) extra = '\n<span class="warn">' + ICONS.alert + ' 與 A 的 origin URL 不同</span>';
-    vbSetStatus(inp, ok ? 'ok' : 'bad', {
-      path: row.path, summary: ok ? d.summary : null,
-      err: ok ? '' : ((d.summary && d.summary.error) || '不是有效的 Git Repo'),
-      extra: extra
-    });
-  });
-}
-
-// 回傳 Promise：同路徑已通過->立即完成；驗證進行中->加入同一個請求；其餘->實際送出驗證
-function vbValidate(input, force) {
-  const s = input._vb;
-  if (!s) return Promise.resolve();
-  if (s.blurTimer) { clearTimeout(s.blurTimer); s.blurTimer = null; }   // 已實際送出：取消 debounce 待觸發
-  const v = input.value.trim();
-  if (!v) { vbSetStatus(input, 'empty', { path: null }); s.pending = null; return Promise.resolve(); }
-  // 同路徑不重驗（省大 Repo 幾十秒）；force（Enter／重新驗證鈕）繞過此快取
-  if (!force && s.status === 'ok' && s.path === v) return Promise.resolve();
-  if (!force && s.status === 'checking' && s.path === v && s.pending) return s.pending; // 加入進行中；force 一定要新請求（舊請求可能命中快取，繞過意圖會落空）
-  const p = vbDoValidate(input, v, force).then(function () { if (s.pending === p) s.pending = null; });
-  s.pending = p;
-  return p;
-}
-
-async function vbDoValidate(input, v, force) {
-  const s = input._vb;
-  if (s.group === 'sync-dst') {
-    // 送出前先擋同路徑：與 A 相同＝彈窗提示；與其他目的列重複＝紅旗（不發請求）
-    const clash = dstPathClash(input, v, true);
-    if (clash) {
-      vbSetStatus(input, 'bad', {
-        path: v,
-        err: clash === 'src' ? '不能與來源 Repo（A）同一路徑' : '與其他目的 Repo 列同一路徑'
-      });
-      if (clash === 'src' && !batchValidating) {
-        alert('目的 Repo 不能與來源 Repo（A）使用同一路徑，請改為其他 Repo。');
+    function renderDsts() {
+      var ul = $('#dstList');
+      if (ul.children.length !== dsts.length) {
+        ul.innerHTML = dsts.map(function (d, i) {
+          return '<li class="gr-dstrow" data-i="' + i + '"><span class="gr-dstrow__icon"></span>' +
+            '<div class="gr-dstrow__main"><div class="tb-input-row"><input class="tb-input tb-input--mono" aria-label="目的 Repo ' + (i + 1) + '" placeholder="目的 Repo 資料夾" spellcheck="false" autocomplete="off">' +
+            '<button type="button" class="tb-btn tb-btn--icon" data-browse="row" title="選資料夾" aria-label="選資料夾">' + ic('folder-open') + '</button></div>' +
+            '<div class="gr-dstrow__note"></div></div>' +
+            '<button type="button" class="tb-btn tb-btn--ghost tb-btn--icon tb-btn--sm" title="移除" aria-label="移除這個目的 Repo" data-del>' + ic('x') + '</button></li>';
+        }).join('');
+        $$('#dstList input').forEach(function (inp, i) { inp.value = dsts[i]; });
       }
-      return;
+      $$('#dstList .gr-dstrow').forEach(function (li, i) {
+        var s = rowState(i);
+        li.className = 'gr-dstrow gr-dstrow--' + s.st;
+        var icon = { ok: 'circle-check', warn: 'triangle-alert', bad: 'circle-x', busy: 'loader', empty: 'folder-open' }[s.st];
+        li.querySelector('.gr-dstrow__icon').innerHTML = TbIcons.svg(icon, { size: 16 }).replace('<svg', s.st === 'busy' ? '<svg class="gr-spin"' : '<svg');
+        var note = li.querySelector('.gr-dstrow__note');
+        note.className = 'gr-dstrow__note' + (s.st === 'bad' ? ' gr-dstrow__note--bad' : '');
+        note.innerHTML = esc(s.note) + (s.force ? ' <span class="tb-badge tb-badge--warn">需要確認</span>' : '');
+        li.querySelector('[data-del]').hidden = dsts.length === 1 && !dsts[0];
+      });
+      var cnt = dsts.filter(function (d) { return d.trim(); }).length;
+      $('#dstCount').textContent = cnt + ' 個';
     }
-  }
-  vbSetStatus(input, 'checking', { path: v });
-  // 送出前先拍目的列快照：dstList 與回應對映都以快照為準，
-  // 回應抵達時再逐列確認路徑未變（見 vbGroupResult）
-  let snap = null;
-  let r;
-  try {
-    const body = { src: v };
-    if (force) body.force = true;   // 繞過伺服器短效快取（外部動過 Repo 時 Enter 取最新）
-    if (s.group === 'sync-src') {
-      snap = dstRowsWithInputs();
-      body.dstList = snap.map(function (p) { return p.path; });
-    }
-    r = await apiPost('/api/validate', body);
-  } catch (e) {
-    vbSetStatus(input, 'bad', { err: '無法連線至伺服器' });
-    return;
-  }
-  // 等待期間使用者又改了路徑：這次結果作廢，燈退回未驗證（髒狀態本就隱藏），
-  // 留 spinner 會永久轉下去；blur/Enter 會對新值再觸發驗證
-  if (input.value.trim() !== v) { vbSetStatus(input, 'empty', { path: null }); return; }
-  if (r.status !== 200 || !r.json || !r.json.src) {
-    vbSetStatus(input, 'bad', { err: (r.text || '驗證失敗').slice(0, 300) });
-    return;
-  }
-  const sum = r.json.src;
-  if (!sum.ok) {
-    vbSetStatus(input, 'bad', { err: sum.error || '不是有效的 Git Repo' });
-    if (s.group === 'sync-src') vbGroupResult(r.json, snap);   // 目的列也要顯示（src 壞了各 dst 仍會被驗證）
-    return;
-  }
-  let extra = '';
-  if (s.group === 'sync-dst') {
-    // 單獨驗證目的列時，前端直接比對兩邊 origin（資料已在手，省一次 pair 驗證）
-    const srcSum = vbSrcSummary();
-    if (srcSum && srcSum.origin !== sum.origin) extra = '\n<span class="warn">' + ICONS.alert + ' 與 A 的 origin URL 不同</span>';
-  }
-  vbSetStatus(input, 'ok', { summary: sum, err: '', extra: extra });
-  if (s.group === 'sync-dst') rebuildSubsFromCache();   // 目的集合變了：用各列快取本地重組清單
-  if (s.group === 'sync-src') {
-    vbGroupResult(r.json, snap);
-    markDstPathClashes();   // 來源改成與某目的列同路徑：該列改紅燈（可能原本是綠燈）＋提示
-    renderSubChecklist(r.json);
-    // sameCommonDir / origin 不同的警告已寫入各目的列的 extra，不彈窗（避免阻塞一鍵同步流程）
-  }
-}
-
-// 依畫面順序回傳所有非空白目的列（含 input 元素與 summary），與後端 dstList 順序一致
-function dstRowsWithInputs() {
-  const out = [];
-  document.querySelectorAll('#sync-dst-rows .dst-row').forEach(function (row) {
-    const input = row.querySelector('input');
-    const v = input.value.trim();
-    if (v) out.push({ path: v, input: input, el: row.querySelector('.repo-summary') });
-  });
-  return out;
-}
-
-// ---------- 同路徑檢查（本地同步） ----------
-// 正規化後比較（忽略大小寫、斜線方向、尾端斜線），避免「看起來不同、其實同一個資料夾」。
-function normPath(p) {
-  let v = String(p || '').trim().replace(/\//g, '\\').toLowerCase();
-  while (v.length > 2 && v.endsWith('\\')) v = v.slice(0, -1);
-  return v;
-}
-// ensureSyncValidated 批次補驗證時不逐條彈窗（送出端會彙整提示），只標紅燈進失敗清單
-let batchValidating = false;
-// 一筆目的路徑與誰相同：'src'＝與來源 A　'dup'＝與其他目的列重複　''＝正常
-// allRows=true（實際驗證那條列時）：與「任何」其他列相同都算，最後造成重複的那條標紅；
-// allRows=false（批次掃描）：只與更前面的列比較，重複對只標後出現的一條、保留一條可用。
-function dstPathClash(input, v, allRows) {
-  const k = normPath(v);
-  if (!k) return '';
-  if (normPath($('sync-src').value) === k) return 'src';
-  const rows = document.querySelectorAll('#sync-dst-rows .dst-row');
-  for (let i = 0; i < rows.length; i++) {
-    const el = rows[i].querySelector('input');
-    if (el === input) continue;
-    if (!allRows && i > Array.prototype.indexOf.call(rows, input)) continue;   // 順序模式只看更前面的列
-    if (normPath(el.value) === k) return 'dup';
-  }
-  return '';
-}
-// 依目前來源值重掃所有目的列：與 A 同路徑→紅燈＋彈窗提示；B 列彼此重複→後列紅燈（不彈窗）。
-// 回傳與 A 同路徑的清單。來源驗證通過後與批次補驗證前都會呼叫。
-function markDstPathClashes() {
-  const msgs = [];
-  dstRowsWithInputs().forEach(function (r) {
-    const clash = dstPathClash(r.input, r.path);
-    if (!clash) return;
-    vbSetStatus(r.input, 'bad', {
-      path: r.path,
-      err: clash === 'src' ? '不能與來源 Repo（A）同一路徑' : '與其他目的 Repo 列同一路徑'
+    $('#dstList').addEventListener('input', function (e) {
+      var li = e.target.closest('.gr-dstrow'); if (!li) return;
+      dsts[+li.dataset.i] = e.target.value;
+      changed(true);
     });
-    if (clash === 'src') msgs.push(r.path);
-  });
-  if (msgs.length && !batchValidating) {
-    alert('以下目的 Repo 與來源 Repo（A）同一路徑，不能同步，請改為其他 Repo：\n' +
-      msgs.map(function (m) { return ' - ' + m; }).join('\n'));
-  }
-  return msgs;
-}
-
-// 同步頁：把所有髒/未驗證的框依序補驗證；回傳失敗原因清單（空＝全部通過）
-async function ensureSyncValidated() {
-  const bad = [];
-  const inputs = [$('sync-src')].concat(dstRowsWithInputs().map(function (r) { return r.input; }));
-  batchValidating = true;   // 同路徑等問題只標紅燈進失敗清單，不逐條彈窗
-  try {
-    // 先全列掃描：兩條早已驗證通過的列事後被改成互相重複時也要抓出（只標後出現者）
-    markDstPathClashes();
-    for (let i = 0; i < inputs.length; i++) {
-      const inp = inputs[i];
-      const v = inp.value.trim();
-      if (!v) continue;
-      await vbValidate(inp);   // 已通過->立即返回；進行中->加入；髒/失敗->送出
-      const t = inp._vb;
-      if (t.status !== 'ok' || t.path !== v) bad.push(v + '：' + (t.err || '驗證未通過'));
-    }
-  } finally {
-    batchValidating = false;
-  }
-  return bad;
-}
-
-// ---------- Submodule 勾選（只影響本地同步） ----------
-function subsListReady() { return !$('sync-subs-details').classList.contains('hidden'); }
-function checkedSubPaths() {
-  return Array.prototype.slice.call(document.querySelectorAll('#sync-subs-list input[type=checkbox]'))
-    .filter(function (cb) { return cb.checked; })
-    .map(function (cb) { return cb.dataset.path; });
-}
-// ---------- 同步流程快照（重整後回復用） ----------
-// Job 本身存在伺服器記憶體（/api/jobs 可查、預覽 plan 也還在），重整失掉的只是
-// JS -held 的流程狀態：previewJobId、預覽表格、執行同步按鈕。把最近一輪預覽與
-// 對應的套用 job 記在 localStorage，頁面重新載入且表單驗證穩定後還原。
-const FLOW_STORAGE_KEY = 'grm.syncflow.v1';
-function flowDstKey(list) {
-  return list.map(function (p) { return String(p).trim().toLowerCase().replace(/[\\/]+$/, ''); })
-    .filter(Boolean).sort().join('\n');
-}
-function saveFlowSnapshot(patch) {
-  let snap = {};
-  try { snap = JSON.parse(localStorage.getItem(FLOW_STORAGE_KEY) || '{}') || {}; } catch (e) { snap = {}; }
-  for (const k in patch) snap[k] = patch[k];
-  try { localStorage.setItem(FLOW_STORAGE_KEY, JSON.stringify(snap)); } catch (e) { }
-}
-function clearFlowSnapshot() {
-  try { localStorage.removeItem(FLOW_STORAGE_KEY); } catch (e) { }
-}
-
-// ---------- 一鍵同步「意圖」（獨立 key，不與流程快照共生命週期） ----------
-// 一鍵同步送套用前被重整打斷 → 還原後自動接續的判斷依據。刻意不放 FLOW 快照：
-// 快照會被 invalidatePreview／startPreviewJob／還原邏輯多方清寫，意圖混在裡面
-// 容易留下「過期卻永久有效」的地雷。這裡帶時間戳視窗與表單指紋，並由放棄路徑清除。
-const ONECLICK_INTENT_KEY = 'grm.oneclickintent.v1';
-const ONECLICK_INTENT_TTL_MS = 10 * 60 * 1000;   // 超過 10 分鐘的意圖視為過期，不再自動接續
-function writeOneclickIntent(src, dsts) {
-  try {
-    localStorage.setItem(ONECLICK_INTENT_KEY, JSON.stringify(
-      { t: Date.now(), src: src || '', dsts: dsts || [], applied: false }));
-  } catch (e) { }
-}
-function markOneclickApplied() {
-  try {
-    const it = JSON.parse(localStorage.getItem(ONECLICK_INTENT_KEY) || 'null');
-    if (it) { it.applied = true; localStorage.setItem(ONECLICK_INTENT_KEY, JSON.stringify(it)); }
-  } catch (e) { }
-}
-function clearOneclickIntent() {
-  try { localStorage.removeItem(ONECLICK_INTENT_KEY); } catch (e) { }
-}
-function readOneclickIntent() {
-  let it = null;
-  try { it = JSON.parse(localStorage.getItem(ONECLICK_INTENT_KEY) || 'null'); } catch (e) { return null; }
-  if (!it || it.applied !== false || !Array.isArray(it.dsts)) return null;
-  if (!(it.t > 0) || (Date.now() - it.t) > ONECLICK_INTENT_TTL_MS) { clearOneclickIntent(); return null; }
-  return it;
-}
-// 目前表單是否仍是意圖當時的組合（src／所有目的列，正規化比對）
-function formMatchesIntent(it) {
-  if (!it) return false;
-  return flowDstKey([it.src || '']) === flowDstKey([$('sync-src').value.trim()]) &&
-    flowDstKey(it.dsts) === flowDstKey(dstRowPairs().map(function (p) { return p.path; }));
-}
-// 自動接續評估：意圖存活＋開關開啟＋非一鍵進行中＋表單未變 + 驗證全綠才觸發
-function maybeOneclickResume() {
-  if (oneclickRunning || !$('sync-auto-resume-cb').checked) return;
-  const it = readOneclickIntent();
-  if (!it) return;
-  // 表單還沒被「上次設定」回填（重整開頁時 reattach 的 renderPreview 可能先跑）：
-  // 空表單比對必然不符，此時跳過不清意圖，由 initProfileRestore 末尾再評估一次。
-  if (!$('sync-src').value.trim() && !dstRowPairs().length) return;
-  if (!formMatchesIntent(it)) { clearOneclickIntent(); return; }   // 表單已改：接續語意不成立
-  scheduleOneclickResume();
-}
-
-function invalidatePreview() {
-  if (previewJobId != null) {
-    previewJobId = null;
-    clearFlowSnapshot();   // 預覽作廢時，流程快照一併清掉
-    $('sync-apply').disabled = true;
-    $('sync-apply').textContent = '執行同步（預覽已失效，請重新預覽）';
-    $('sync-apply').classList.remove('danger');   // 停用狀態用中性灰，紅色只留給可執行時
-    $('sync-apply').classList.add('secondary');
-  }
-}
-// 合併來源與所有目的列的 Submodule 初始化狀態 -> { key: { path, initA, initB } }
-// （renderSubChecklist 與送前輕量比對 subsMapDiffers 共用）
-function buildSubsMap(json) {
-  const map = {};
-  function addAll(paths, side) {
-    (paths || []).forEach(function (p) {
-      const k = p.path.toLowerCase();
-      if (!map[k]) map[k] = { path: p.path, initA: false, initB: false };
-      map[k][side] = !!p.initialized;
+    $('#dstList').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-del]'); if (!b) return;
+      var i = +b.closest('.gr-dstrow').dataset.i;
+      dsts.splice(i, 1); if (!dsts.length) dsts.push('');
+      $('#dstList').innerHTML = ''; changed(true);
     });
-  }
-  addAll(json.src && json.src.submodulePaths, 'initA');
-  if (json.dsts && json.dsts.length) {
-    json.dsts.forEach(function (d) { addAll(d.summary && d.summary.submodulePaths, 'initB'); });
-  } else {
-    addAll(json.dst && json.dst.submodulePaths, 'initB');
-  }
-  return map;
-}
-function renderSubChecklist(json) {
-  const det = $('sync-subs-details');
-  const box = $('sync-subs-list');
-  const map = buildSubsMap(json);
-  subsRenderMap = map;   // 記下這份清單對應的狀態（送前輕量比對的基準）
-  const keys = Object.keys(map).sort();
-  if (!keys.length) {
-    det.classList.add('hidden');
-    $('subs-toolbar').classList.add('hidden');
-    box.innerHTML = '<span class="fm-empty">兩邊都沒有 Submodule。</span>';
-    invalidatePreview();
-    return;
-  }
-  det.classList.remove('hidden');
-  // 不強制展開：清單保持收合，統計已寫在 summary；使用者展開後重新驗證也維持他的選擇
-  $('subs-toolbar').classList.remove('hidden');
-  box.innerHTML = '';
-  const recurseOn = $('sync-recurse').checked;
-  const bothCount = keys.filter(function (k) { return map[k].initA && map[k].initB; }).length;
-  if (!bothCount) {
-    const tip = document.createElement('div');
-    tip.className = 'subs-skip-tip';
-    tip.textContent = '目前沒有兩邊皆已初始化的 Submodule，遞迴同步不會處理任何一顆' +
-      (keys.some(function (k) { return map[k].initA && !map[k].initB; }) ? '；B 側可點右方「從 A 初始化」處理' : '');
-    box.appendChild(tip);
-  }
-  // 「從 A 初始化」需明確的單一目的 Repo；多目的時不顯示（不知道要初始化哪邊）
-  const singleDst = dstRowsWithInputs().length === 1;
-  keys.forEach(function (k) {
-    const it = map[k];
-    const both = it.initA && it.initB;
-    const label = document.createElement('label');
-    label.className = 'sub-item' + (both ? '' : ' disabled');
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.checked = both;                 // 預設全選「兩邊皆可處理」者
-    cb.disabled = !both || !recurseOn; // 未初始化或已關遞迴：不可勾
-    if (!both) cb.dataset.uninit = '1';
-    cb.dataset.path = it.path;
-    cb.addEventListener('change', function () { invalidatePreview(); updateSubCount(); });
-    const name = document.createElement('span');
-    name.textContent = ' ' + it.path + ' ';
-    label.appendChild(cb);
-    label.appendChild(name);
-    if (!both) {
-      const tag = document.createElement('span');
-      tag.className = 'git-tag warn-tag';
-      tag.textContent = (!it.initA ? 'A' : 'B') + ' 未初始化（會略過）';
-      label.appendChild(tag);
-    }
-    if (it.initA && !it.initB && singleDst) {
-      const ib = document.createElement('button');
-      ib.type = 'button';
-      ib.className = 'btn small secondary sub-init-btn';
-      ib.textContent = '從 A 初始化';
-      ib.title = '以 A 的本機複製在 B 初始化這顆 Submodule（不需要網路；完成後自動重新驗證）';
-      ib.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); subInitFromA(it.path, ib); });
-      label.appendChild(ib);
-    }
-    box.appendChild(label);
-  });
-  updateSubCount();
-  invalidatePreview();
-  applyPendingSubSelection();
-}
+    $('#addDst').onclick = function () {
+      dsts.push(''); $('#dstList').innerHTML = ''; renderDsts();
+      var ins = $$('#dstList input'); ins[ins.length - 1].focus();
+    };
 
-// ---------- Submodule 清單：本地重建（免重複整趟驗證） ----------
-// 清單資料其實都已在各驗證燈的快取裡：來源回應含 A 側 submodulePaths，
-// 每條目的列的驗證回應含 B 側。目的列增／刪／換路徑後直接用快取在本地重組，
-// 不再對來源補跑整趟完整驗證。快取不齊（例如剛改路徑尚未重驗）時維持原清單；
-// 工具外動過初始化造成的落差，由送出前的 subsLightCheck 輕量比對補上。
-function subsCacheJson() {
-  const src = $('sync-src');
-  if (!src._vb || src._vb.status !== 'ok' || src._vb.path !== src.value.trim()) return null;
-  const pairs = dstRowsWithInputs();
-  if (!pairs.length) return null;
-  const dsts = [];
-  for (let i = 0; i < pairs.length; i++) {
-    const iv = pairs[i].input._vb;
-    if (!iv || iv.status !== 'ok' || iv.path !== pairs[i].path) return null;
-    dsts.push({ summary: iv.summary });
-  }
-  return { src: src._vb.summary, dsts: dsts };
-}
-// 重組清單並保留使用者勾選：舊的「可處理」項目沿用原勾選；新增者可處理者維持
-// renderSubChecklist 預設（勾選）；轉為未初始化者自然落到略過列。
-function rebuildSubsFromJson(j) {
-  const prevChecked = {}, prevKnown = {}, prevUsable = {};
-  subCbs().forEach(function (cb) {
-    const k = cb.dataset.path.toLowerCase();
-    prevKnown[k] = true;
-    prevChecked[k] = cb.checked;
-    prevUsable[k] = cb.dataset.uninit !== '1';
-  });
-  renderSubChecklist(j);
-  subCbs().forEach(function (cb) {
-    if (cb.dataset.uninit === '1') return;
-    const k = cb.dataset.path.toLowerCase();
-    // 只沿用「上次也可處理」者的勾選；上次被略過（未勾）者轉為可處理時採預設勾選，新增者亦然
-    if (prevKnown[k] && prevUsable[k]) cb.checked = !!prevChecked[k];
-  });
-  updateSubCount();
-}
-function rebuildSubsFromCache() {
-  if (!subsListReady()) return;   // 清單尚未建立：等來源驗證自然產生
-  const j = subsCacheJson();
-  if (j) rebuildSubsFromJson(j);
-}
-
-// ---------- 送出前輕量比對（搭配本地重建） ----------
-// 問後端各 Repo「目前」的 Submodule 初始化旗標：只跑 git submodule status，
-// 不掃分支與工作目錄，單趟百毫秒級。與畫面清單不一致時自動重建並提示。
-// 查詢失敗不阻擋送出：後端預覽／套用時仍會逐顆即時判定，最多多列一條「跳過」。
-let subsRenderMap = null;   // 畫面清單渲染時的合併狀態（比對基準）
-async function subsLightCheck() {
-  if (!subsListReady()) return;
-  const srcV = $('sync-src').value.trim();
-  const rows = dstRowsWithInputs();
-  if (!srcV || !rows.length) return;
-  let r;
-  try {
-    r = await apiPost('/api/subs/status', { paths: [srcV].concat(rows.map(function (x) { return x.path; })) });
-  } catch (e) { return; }
-  if (r.status !== 200 || !r.json || !Array.isArray(r.json.items)) return;
-  if (r.json.items.length < 1 + rows.length) return;               // 回應不齊：維持現況
-  if (r.json.items.some(function (it) { return !it.ok; })) return;  // 有 Repo 問不到：維持現況
-  const j = {
-    src: { submodulePaths: r.json.items[0].subs || [] },
-    dsts: r.json.items.slice(1).map(function (it) { return { summary: { submodulePaths: it.subs || [] } }; })
-  };
-  if (!subsMapDiffers(buildSubsMap(j))) return;
-  rebuildSubsFromJson(j);
-  profileHint('Submodule 初始化狀態有變動，勾選清單已自動更新');
-}
-// 比對「新查到的狀態」與「畫面清單渲染時」：路徑集合與各別 init 旗標全同才算沒變
-function subsMapDiffers(now) {
-  const old = subsRenderMap || {};
-  const keys = Object.keys(now);
-  if (keys.length !== Object.keys(old).length) return true;
-  return keys.some(function (k) {
-    const a = old[k];
-    return !a || a.initA !== now[k].initA || a.initB !== now[k].initB;
-  });
-}
-
-// ---------- Submodule：在 B 從 A 初始化（後端子行程執行，本地複製） ----------
-async function subInitFromA(relPath, btn) {
-  const src = $('sync-src').value.trim();
-  const rows = dstRowsWithInputs();
-  if (!src || rows.length !== 1) { alert('請確認來源與目的 Repo：「從 A 初始化」僅支援單一目的 Repo 的情境'); return; }
-  if (!confirm('要在 B 以 A 的本機複製初始化「' + relPath + '」嗎？\n完成後這顆 Submodule 的 origin 會暫時指向 A 的本機路徑。')) return;
-  const old = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '初始化中…';
-  let ok = false;
-  let stale = false;   // 後端回報畫面狀態過期（已是初始化／找不到等）：自動重驗自愈
-  try {
-    const r = await apiPost('/api/submodule/init-from-a', { src: src, dst: rows[0].path, path: relPath });
-    if (r.status === 200 && r.json && r.json.ok) ok = true;
-    else if (r.status === 409) alert('目前有工作在進行中，無法初始化，請等它結束後再試');
-    else {
-      const msg = String((r.json && (r.json.message || r.json.error)) || r.text || ('HTTP ' + r.status)).slice(0, 500);
-      alert('初始化失敗：' + msg);
-      stale = msg.indexOf('重新驗證') >= 0;
-    }
-  } catch (e) {
-    alert('初始化請求中斷：' + e.message + '\n伺服器可能仍在背景進行，請看頂部狀態徽章；結束前請先不要重複點擊。');
-  }
-  if (ok || stale) {
-    // 強制重驗來源列（請求自帶 dstList，目的列燈與清單一併更新）；
-    // 清單重畫後此按鈕自然消失（已初始化），或從舊清單取得新狀態
-    await vbValidate($('sync-src'), true);
-  } else {
-    btn.disabled = false;
-    btn.textContent = old;
-  }
-}
-
-// 載入設定檔後，等清單重畫完成再把 Submodule 勾選還原（profile 模組設定 pending）
-function applyPendingSubSelection() {
-  if (!pendingProfileSubs) return;
-  const want = {};
-  pendingProfileSubs.forEach(function (p) { want[String(p).toLowerCase()] = true; });
-  // 空清單多半是「清單還沒建好時存的檔」（存檔當下驗證中、清單尚未渲染），
-  // 不是使用者刻意全取消：套下去會把預設全選清光且每次重整都重複污染，故保留預設勾選。
-  if (Object.keys(want).length) {
-    subCbs().forEach(function (cb) {
-      if (cb.disabled) return;
-      cb.checked = !!want[String(cb.dataset.path).toLowerCase()];
-    });
-  }
-  pendingProfileSubs = null;
-  updateSubCount();
-}
-// 關閉「遞迴處理 Submodule」時，勾選清單整體暫時不可勾
-$('sync-recurse').addEventListener('change', function () {
-  const on = this.checked;
-  document.querySelectorAll('#sync-subs-list input[type=checkbox]').forEach(function (cb) {
-    cb.disabled = !on || cb.dataset.uninit === '1';
-  });
-  updateSubCount();
-  invalidatePreview();
-});
-
-// ---------- Submodule 全選／清空 ----------
-function subCbs() {
-  return Array.prototype.slice.call(document.querySelectorAll('#sync-subs-list input[type=checkbox]'));
-}
-// 可勾選＝兩邊都已初始化（uninit 者永遠略過）；遞迴關閉時全部不可選
-function updateSubCount() {
-  const on = $('sync-recurse').checked;
-  const cbs = subCbs();
-  const eligible = cbs.filter(function (cb) { return cb.dataset.uninit !== '1'; });
-  const uninit = cbs.length - eligible.length;
-  const sel = eligible.filter(function (cb) { return cb.checked; }).length;
-  $('subs-count').textContent = on ? ('已選 ' + sel + ' / ' + eligible.length) : '遞迴已關閉，全部略過';
-  // 標題列統計：清單收合時也能一眼看到預設全選／略過數量
-  $('subs-sum-count').textContent = on
-    ? ('（已選 ' + sel + '／可處理 ' + eligible.length + '、略過 ' + uninit + '）')
-    : '（遞迴已關閉，全部略過）';
-  const none = !on || !eligible.length;
-  $('subs-all').disabled = none || eligible.every(function (cb) { return cb.checked; });
-  $('subs-none').disabled = none || sel === 0;
-}
-$('subs-all').addEventListener('click', function () {
-  subCbs().forEach(function (cb) { if (!cb.disabled) cb.checked = true; });
-  updateSubCount();
-  invalidatePreview();
-});
-$('subs-none').addEventListener('click', function () {
-  subCbs().forEach(function (cb) { if (!cb.disabled) cb.checked = false; });
-  updateSubCount();
-  invalidatePreview();
-});
-// 「重新驗證」：來源與所有目的 Repo 忽略同路徑快取一次重驗（外部動過 submodule／
-// 完成手動初始化後清單沒跟上時用）。來源請求自帶 dstList，一趟更新所有燈與清單。
-$('subs-refresh').addEventListener('click', async function () {
-  const src = $('sync-src');
-  if (!src.value.trim()) { alert('請先輸入來源 Repo 路徑'); return; }
-  const btn = this;
-  const old = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '驗證中…';
-  try {
-    await vbValidate(src, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = old;
-  }
-});
-
-// ---------- 本地同步（一個來源 -> 多個目的） ----------
-let previewJobId = null;
-let lastConflicts = {};   // key: "目的序-列序" -> 衝突字串清單，供明細列展開
-
-function addDstRow(value) {
-  const wrap = $('sync-dst-rows');
-  const row = document.createElement('div');
-  row.className = 'dst-row';
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.placeholder = '例：D:\\MyProject_2';
-  input.value = value || '';
-  input.addEventListener('input', invalidatePreview);
-  const browse = document.createElement('button');
-  browse.type = 'button';
-  browse.className = 'icon-btn browse-btn';
-  browse.title = '瀏覽資料夾';
-  browse.innerHTML = ICONS.folder;
-  browse.addEventListener('click', function () { fmOpenFor(input); });
-  const del = document.createElement('button');
-  del.type = 'button';
-  del.className = 'dst-del';   // 資料夾按鈕右上角的小角標（絕對定位，不佔列寬）
-  del.title = '移除這個目的 Repo';
-  del.innerHTML = ICONS.x;
-  del.addEventListener('click', function () {
-    row.remove();
-    refreshDstDels();
-    invalidatePreview();
-    rebuildSubsFromCache();   // 刪列後用剩下各列的快取立即重組清單（免再跑驗證）
-    scheduleSaveLast();   // 目的列增刪也要記進「上次設定」
-  });
-  const sum = document.createElement('div');
-  sum.className = 'repo-summary';
-  row.appendChild(input);
-  row.appendChild(browse);
-  row.appendChild(del);
-  row.appendChild(sum);
-  wrap.appendChild(row);
-  vbAttach(input, 'sync-dst', sum);
-  refreshDstDels();
-  return row;
-}
-// 只剩一列時隱藏刪除鈕（避免把目的 Repo 刪光）；增／刪列後都要刷新
-function refreshDstDels() {
-  const rows = document.querySelectorAll('#sync-dst-rows .dst-row');
-  const hide = rows.length <= 1;
-  rows.forEach(function (row) {
-    const del = row.querySelector('.dst-del');
-    if (del) del.classList.toggle('hidden', hide);
-  });
-}
-function dstRowPairs() {
-  // 依畫面順序回傳 { path, el }（略過空白列，保留對應關係）
-  const pairs = [];
-  document.querySelectorAll('#sync-dst-rows .dst-row').forEach(function (row) {
-    const v = row.querySelector('input').value.trim();
-    if (v) pairs.push({ path: v, el: row.querySelector('.repo-summary') });
-  });
-  return pairs;
-}
-$('sync-dst-add').addEventListener('click', function () { addDstRow('').querySelector('input').focus(); });
-$('sync-src').addEventListener('input', invalidatePreview);
-addDstRow('');   // 初始一列空白
-
-// 明細展開／收合（事件委派掛在 per-dst 容器，一次只看一列）
-$('sync-per-dst').addEventListener('click', function (ev) {
-  const btn = ev.target.closest('.detail-btn');
-  if (!btn) return;
-  const tr = btn.closest('tr');
-  const next = tr.nextElementSibling;
-  if (next && next.classList.contains('detail-row')) {   // 收合
-    next.remove();
-    btn.innerHTML = ICONS.chevronDown;
-    return;
-  }
-  this.querySelectorAll('tr.detail-row').forEach(function (r) { r.remove(); });
-  this.querySelectorAll('.detail-btn').forEach(function (b) { b.innerHTML = ICONS.chevronDown; });
-  const dr = document.createElement('tr');
-  dr.className = 'detail-row';
-  dr.innerHTML = '<td colspan="5"><pre class="conf-detail">' +
-    (lastConflicts[btn.dataset.key] || []).map(esc).join('\n') + '</pre></td>';
-  tr.after(dr);
-  btn.innerHTML = ICONS.chevronUp;
-});
-
-// ---------- 送出時的視覺回饋（按鈕轉圈＋階段文字） ----------
-// 送出當下先收起舊預覽結果，避免新結果產生前新舊混看；
-// 進度提示只在按鈕上顯示（曾有全寬「計算差異中…」列與按鈕文字重複，已移除）
-function hideStalePreview() {
-  $('sync-preview-box').classList.add('hidden');
-}
-// 按鈕忙碌態：轉圈＋階段文字；clearBtn 還原原本按鈕文字
-function setBtnBusy(btn, text) {
-  if (!btn.dataset.label) btn.dataset.label = btn.textContent;
-  btn.classList.add('busy');
-  btn.innerHTML = VB_SPIN + esc(text);
-}
-function clearBtn(btn) {
-  btn.classList.remove('busy');
-  btn.innerHTML = esc(btn.dataset.label || btn.textContent);
-}
-
-// 送出預覽工作並等完成；回傳 { ok, job }（409/啟動失敗時 ok=false）
-// silent=true：套用完成後的自動重掃用——撞車/失敗靜默放棄，不彈窗不打擾
-async function startPreviewJob(silent) {
-  const body = {
-    src: $('sync-src').value.trim(),
-    dstList: dstRowPairs().map(function (p) { return p.path; }),
-    includeOrigin: $('sync-origin').checked,
-    includeHeads: $('sync-heads').checked,
-    headsPrefix: $('sync-heads-prefix').value.trim(),   // 空白＝伺服器用預設命名空間
-    recurse: $('sync-recurse').checked
-  };
-  if (subsListReady()) body.submodules = checkedSubPaths();   // 有勾選清單時只同步被勾選者
-  const r = await apiPost('/api/sync/preview', body);
-  if (r.status === 409) {
-    if (silent) return { ok: false };
-    showJobPanel(); setJobBadge('待機', 'idle'); alert('已有工作進行中'); return { ok: false };
-  }
-  if (!r.json || !r.json.jobId) {
-    if (silent) return { ok: false, msg: r.text };
-    setJobBadge('待機', 'idle'); alert(r.text || '啟動預覽失敗'); return { ok: false, msg: r.text };
-  }
-  if (autoRepreviewTimer) { clearInterval(autoRepreviewTimer); autoRepreviewTimer = null; }   // 新一輪預覽開始：作廢等待中的自動重掃
-  clearFlowSnapshot();   // 新一輪預覽進行中：舊快照別讓重整還原邏輯誤用（Done 時 renderPreview 會重寫）
-  $('sync-apply').disabled = true;
-  const job = await watchJob(r.json.jobId);
-  return { ok: true, job: job };
-}
-
-$('sync-preview').addEventListener('click', async function () {
-  const btn = this;
-  const src = $('sync-src').value.trim();
-  const dsts = dstRowPairs().map(function (p) { return p.path; });
-  if (!src || !dsts.length) { alert('請輸入 A 與至少一個 B 的路徑'); return; }
-  btn.disabled = true;
-  $('sync-oneclick').disabled = true;
-  setJobBadge('等待指令中', 'busy');   // 按下立即脫離「待機」：補驗證與排隊都算這段
-  try {
-    // 預覽前補驗證：髒/未驗證/上次失敗的框先驗證，任一失敗即停止
-    hideStalePreview();
-    setBtnBusy(btn, '驗證 Repo 中…');
-    const bad = await ensureSyncValidated();
-    if (bad.length) { setJobBadge('待機', 'idle'); alert('Repo 驗證未通過：\n' + bad.join('\n')); return; }
-    setBtnBusy(btn, '檢查 Submodule…');
-    await subsLightCheck();   // 工具外動過初始化時自動刷新清單（沒變無感）
-    setBtnBusy(btn, '計算差異中…');
-    await startPreviewJob();
-  } catch (e) {
-    // fetch 層異常（例如伺服器進程掛掉）：不留卡在「等待指令中」的徽章
-    setJobBadge('待機', 'idle');
-    alert('預覽啟動失敗：' + (e && e.message ? e.message : e));
-  } finally {
-    clearBtn(btn);
-    btn.disabled = false;
-    $('sync-oneclick').disabled = false;
-  }
-});
-
-// ---------- 一鍵同步（驗證 -> 預覽 -> 套用） ----------
-let oneclickRunning = false;
-$('sync-oneclick').addEventListener('click', async function () {
-  if (oneclickRunning) return;
-  const btn = this;
-  const src = $('sync-src').value.trim();
-  const dsts = dstRowPairs().map(function (p) { return p.path; });
-  if (!src || !dsts.length) { alert('請輸入 A 與至少一個 B 的路徑'); return; }
-  oneclickRunning = true;
-  btn.disabled = true;
-  $('sync-preview').disabled = true;
-  // 流程徽章：按下即刻「等待指令中」，跨驗證/預覽/套用全程有效，
-  // 中途單一工作 Done 由 pollJob 寫「等待指令中」而非「完成」，最後才落終態
-  jobFlow = true;
-  flowLastState = null;
-  setJobBadge('等待指令中', 'busy');
-  try {
-    // 1. 補驗證所有髒/未驗證的框
-    hideStalePreview();
-    setBtnBusy(btn, '驗證 Repo 中…');
-    const bad = await ensureSyncValidated();
-    if (bad.length) { alert('Repo 驗證未通過，已停止一鍵同步：\n' + bad.join('\n')); return; }
-    // 寫入「一鍵意圖」：送套用前被重整打斷時，還原流程靠它辨識並自動接續
-    writeOneclickIntent(src, dsts);
-    // 2. 自動預覽（先做輕量 Submodule 比對，工具外動過初始化時自動刷新清單）
-    setBtnBusy(btn, '檢查 Submodule…');
-    await subsLightCheck();
-    setBtnBusy(btn, '計算差異中…');
-    const prev = await startPreviewJob();
-    if (!prev.ok) return;
-    const job = prev.job;
-    if (job.state !== 'Done' || !job.result) { alert('預覽工作未正常完成，請看工作面板 Log'); return; }
-    const res = job.result;
-    const total = (res.totalAdd || 0) + (res.totalUpdate || 0);
-    // 3. 無差異 -> 提示後結束，不執行
-    if (total === 0) {
-      clearBtn(btn);   // 彈窗期間不顯示轉圈
-      alert('無需同步：兩邊 Ref 沒有差異。\n（衝突略過 ' + (res.totalConflict || 0) + ' 筆屬固定現象，不會套用）');
-      return;
-    }
-    // 4. origin 不同的目的 Repo -> 先彈窗確認，確定才帶 forceOrigin（action 列已預勾 force 則跳過彈窗）
-    let force = false;
-    const mism = (res.perDst || []).filter(function (d) { return d.originMismatch && !d.fatal; });
-    if (mism.length) {
-      if ($('sync-force-always-cb').checked) {
-        force = true;
-      } else {
-        clearBtn(btn);   // 確認彈窗期間不顯示轉圈
-        let msg = '以下目的 Repo 的 origin URL 與 A 不同：';
-        mism.forEach(function (d) {
-          msg += '\n  ' + d.dst + '\n    A：' + (d.originA || '(無)') + '\n    B：' + (d.originB || '(無)');
+    /* ---- 驗證 ---- */
+    var validateSoon = debounce(function (force) { validate(force); }, 450);
+    function validate(force) {
+      var s = src.value.trim();
+      var list = dsts.map(function (d) { return d.trim(); }).filter(Boolean);
+      var seq = ++valSeq;
+      if (!s) { val = null; validating = false; renderAll(); return Promise.resolve(); }
+      validating = true;
+      if (val) Object.keys(val.byPath).forEach(function (k) { val.byPath[k].fresh = false; });
+      if (val) val.srcFresh = false;
+      renderAll();
+      return api('/api/validate', { src: s, dstList: list, force: !!force }).then(function (r) {
+        if (seq !== valSeq) return;
+        validating = false;
+        if (!r.json || !r.json.src) { val = { src: { ok: false, error: errText(r) }, byPath: {}, srcFresh: true }; renderAll(); return; }
+        var by = {}, seen = {}, srcKey = normPath(s);
+        (r.json.dsts || []).forEach(function (d, i) {
+          var p = list[i], k = normPath(p);
+          var rootKey = d.summary && d.summary.ok ? normPath(d.summary.commonDir) + '|' + normPath(d.summary.path) : k;
+          by[k] = { summary: d.summary, sameCommonDir: d.sameCommonDir, originMatch: d.originMatch, fresh: true, dup: !!seen[k] || !!seen[rootKey], sameAsSrc: k === srcKey };
+          seen[k] = true; seen[rootKey] = true;
         });
-        msg += '\n\n確定要把它們視為同一來源並強制同步（forceOrigin）嗎？\n（不想每次都確認，可勾選「一鍵同步」右側的 force）';
-        if (!confirm(msg)) return;
-        force = true;
-      }
+        val = { src: r.json.src, byPath: by, srcFresh: true };
+        subsAll = (r.json.src.ok && r.json.src.submodulePaths) || [];
+        renderAll();
+        schedulePreview(150);
+      }).catch(function () { if (seq === valSeq) { validating = false; renderAll(); } });
     }
-    // 5. 套用（仍走後端 plan，planStale 防護不變）
-    setBtnBusy(btn, '套用中…');
-    const ab = { jobId: job.id, forceOrigin: force, dstList: dsts,
-                 headsPrefix: $('sync-heads-prefix').value.trim() };
-    if (subsListReady()) ab.submodules = checkedSubPaths();
-    const r = await apiPost('/api/sync/apply', ab);
-    if (r.status === 409) { alert('已有工作進行中'); return; }
-    if (r.status === 400 && r.json && r.json.error === 'planStale') {
-      alert(r.json.reason === 'headsPrefix'
-        ? '備份命名空間與預覽時不一致，請重新預覽。'
-        : '目的 Repo 清單或 Submodule 勾選與預覽時不一致，請重新預覽。');
-      previewJobId = null;
-      return;
-    }
-    if (!r.json || !r.json.jobId) { alert(r.text || '啟動同步失敗'); return; }
-    saveFlowSnapshot({ applyJobId: r.json.jobId });   // 記下這輪套用：重整後可回復「進行中／已套用」狀態
-    markOneclickApplied();                            // 已送套用：自動接續意圖完成使命
-    const aj = await watchJob(r.json.jobId);
-    if (aj.state === 'Done') {
-      // 套用完成：自動重掃一輪預覽（oneclickRunning 仍 true，finishJob 鉤子不會重複觸發）
-      setBtnBusy(btn, '重掃差異…');
-      await startPreviewJob(true);
-    }
-  } finally {
-    clearBtn(btn);
-    oneclickRunning = false;
-    // 本輪一鍵結束（成功、無差異、取消、失敗都算）：意圖除役，之後的預覽不會誤接續
-    clearOneclickIntent();
-    $('sync-oneclick').disabled = false;
-    $('sync-preview').disabled = false;
-    if (jobFlow) {
-      // 流程結束但終態還沒人寫（無差異、使用者取消、被擋在啟動前）：
-      // 有跑完過工作寫「完成」，一個工作都沒開始則回「待機」（失敗已由 pollJob 直接寫）
-      jobFlow = false;
-      if (flowLastState === 'Failed') setJobBadge('失敗', 'err');
-      else if (flowLastState === 'Done') setJobBadge('完成', 'ok');
-      else setJobBadge('待機', 'idle');
-    }
-  }
-});
 
-function renderPreview(jobId, result) {
-  previewJobId = jobId;
-  // 記下這輪預覽與當時的表單組合（還原時比對）。新一輪預覽＝上一輪套用紀錄作廢
-  // （applyJobId 清空，按鈕回到可執行的新輪）。
-  const snapPatch = { previewJobId: jobId, applyJobId: null };
-  // 續追（重整後 reattach 的預覽 Done）時表單可能還沒被「上次設定」回填：
-  // 空表單別覆寫快照，寧可保留舊值讓 restoreSyncFlow 的比對自行把關。
-  const snapSrc = $('sync-src').value.trim();
-  const snapDsts = dstRowPairs().map(function (p) { return p.path; });
-  if (snapSrc) snapPatch.src = snapSrc;
-  if (snapDsts.length) snapPatch.dsts = snapDsts;
-  saveFlowSnapshot(snapPatch);
-  // 一鍵意圖存活＋開關開啟＋表單未變：排程自動接續（進行中的 oneclick 自己會接套用，不重複）
-  maybeOneclickResume();
-  $('sync-preview-box').classList.remove('hidden');
-  const perDst = result.perDst || [];
-  let skipTotal = 0;
-  perDst.forEach(function (d) { skipTotal += (d.skipped || []).length; });
-  $('sync-totals').textContent = '合計：' + perDst.length + ' 個目的 Repo　新增 ' + result.totalAdd +
-    '、更新 ' + result.totalUpdate + '、衝突略過 ' + result.totalConflict + '、跳過 Submodule ' + skipTotal + ' 個';
-  const wrap = $('sync-per-dst');
-  wrap.innerHTML = '';
-  lastConflicts = {};
-  let anyMismatch = false;
-  perDst.forEach(function (d, di) {
-    const isFatal = !!d.fatal;
-    // 非 fatal 者做成 <details>：預設全部收合，標題列（路徑＋統計）可點開看明細
-    let html = isFatal
-      ? '<div class="dst-section">'
-      : '<details class="dst-section">';
-    html += (isFatal ? '<div class="dst-summary">' : '<summary class="dst-summary"><span class="chev">' + ICONS.chevronRight + '</span>') +
-      ICONS.hardDrive + ' <b>' + esc(d.dst) + '</b>';
-    if (d.originMismatch) { anyMismatch = true; html += '　<span class="warn">' + ICONS.alert + ' origin 與 A 不同</span>'; }
-    if (isFatal) {
-      html += '</div><div class="bad">' + ICONS.x + ' ' + esc(d.fatal) + '（這個目的 Repo 不會執行）</div></div>';
-      wrap.insertAdjacentHTML('beforeend', html);
-      return;
+    function renderSrc() {
+      var box = $('#srcInfo'), s = src.value.trim();
+      if (!s) { box.innerHTML = '<div class="tb-small tb-muted">填來源 Repo 的資料夾，或按右邊選資料夾。</div>'; return; }
+      if (!val || !val.srcFresh) { box.innerHTML = '<div class="gr-repo__ok gr-repo__ok--busy">' + ic('loader').replace('<svg', '<svg class="gr-spin"') + '驗證中…</div>'; return; }
+      var a = val.src;
+      if (!a.ok) { box.innerHTML = '<div class="gr-repo__ok gr-repo__ok--bad">' + ic('circle-x') + esc(a.error || '無法讀取') + '</div>'; return; }
+      var sm = a.submodules || {};
+      box.innerHTML = '<div class="gr-repo__ok">' + ic('circle-check') + '可以同步</div><dl class="tb-kv gr-kv">' +
+        '<dt>目前分支</dt><dd class="tb-mono">' + esc(a.branch) + (a.head ? ' · ' + esc(a.head) : '') + '</dd>' +
+        '<dt>origin</dt><dd class="tb-mono" title="' + esc(a.origin) + '">' + esc(a.origin || '（沒有設定）') + '</dd>' +
+        '<dt>origin 分支</dt><dd>' + fmtN(a.originRefs) + ' 個</dd>' +
+        '<dt>Submodule</dt><dd>' + (sm.total ? fmtN(sm.total) + ' 個（已初始化 ' + fmtN(sm.initialized) + '）' : '沒有') + '</dd>' +
+        (a.dirty ? '<dt>工作目錄</dt><dd>' + fmtN(a.dirty) + ' 個未提交變更（不影響同步）</dd>' : '') + '</dl>';
     }
-    html += '　<span class="muted">新增 ' + d.totalAdd + '、更新 ' + d.totalUpdate + '、衝突略過 ' + d.totalConflict + '</span></summary>';
-    html += '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Repo</th><th class="num">新增</th>' +
-      '<th class="num">更新</th><th class="num">衝突略過</th><th class="col-detail">明細</th></tr></thead><tbody>';
-    (d.entries || []).forEach(function (e, idx) {
-      const confs = e.conflicts || [];
-      lastConflicts[di + '-' + idx] = confs;
-      const key = di + '-' + idx;
-      const detail = confs.length
-        ? '<button class="icon-btn detail-btn" data-key="' + key + '" title="展開衝突明細（' + confs.length + ' 筆）">' + ICONS.chevronDown + '</button>'
-        : '<span class="muted">—</span>';
-      html += '<tr><td>' + esc(e.label) + '</td><td class="num">' + e.add + '</td><td class="num">' + e.update +
-        '</td><td class="num">' + confs.length + '</td><td class="col-detail">' + detail + '</td></tr>';
+
+    /* ---- Submodule ---- */
+    function initSubs() { return subsAll.filter(function (x) { return x.initialized; }); }
+    function isSel(p) { return subSel === null || subSel.has(p.toLowerCase()); }
+    function selectedSubs() { return initSubs().filter(function (x) { return isSel(x.path); }).map(function (x) { return x.path; }); }
+    function goodRows() {
+      if (!val || !val.src || !val.src.ok) return [];
+      return dsts.map(function (d) { return d.trim(); }).filter(Boolean).filter(function (p) {
+        var r = val.byPath[normPath(p)]; return r && r.fresh && !r.dup && !r.sameAsSrc && r.summary && r.summary.ok && !r.sameCommonDir;
+      }).map(function (p) { return { path: p, row: val.byPath[normPath(p)] }; });
+    }
+    function missingIn(path) {
+      var k = path.toLowerCase();
+      return goodRows().filter(function (g) {
+        var list = g.row.summary.submodulePaths || [];
+        return !list.some(function (x) { return x.initialized && x.path.toLowerCase() === k; });
+      });
+    }
+    function renderSubsSummary() {
+      var t = subsAll.length, ini = initSubs().length, sel = selectedSubs().length;
+      $('#subsBtn').disabled = !t || !$('#optRecurse').checked;
+      if (!val || !val.src || !val.src.ok) { $('#subsSummary').textContent = '填好 A 之後會列出 Submodule'; return; }
+      if (!t) { $('#subsSummary').textContent = 'A 沒有 Submodule'; return; }
+      if (!$('#optRecurse').checked) { $('#subsSummary').textContent = '關閉：只同步主 Repo（A 有 ' + t + ' 個 Submodule）'; return; }
+      var miss = initSubs().filter(function (x) { return missingIn(x.path).length; }).length;
+      $('#subsSummary').innerHTML = '共 ' + t + ' 個：已選 <b>' + sel + '</b>／' + ini + ' 個已初始化' +
+        (t - ini ? '，' + (t - ini) + ' 個 A 沒有初始化會略過' : '') + (miss ? '，' + miss + ' 個 B 還沒初始化' : '');
+    }
+    var dlgSel = null;
+    function renderSubsDialog() {
+      var q = $('#subsQ').value.trim().toLowerCase();
+      var list = subsAll.filter(function (x) { return !q || x.path.toLowerCase().indexOf(q) >= 0; });
+      $('#subsList').innerHTML = list.length ? list.map(function (x) {
+        var on = dlgSel.has(x.path.toLowerCase());
+        var right;
+        if (!x.initialized) right = '<span class="tb-badge">A 沒有初始化</span>';
+        else {
+          var miss = missingIn(x.path);
+          right = miss.length ? '<span class="gr-sub__miss"><span class="gr-sub__right">B 未初始化：</span>' + miss.map(function (g) {
+            return '<button type="button" class="tb-btn tb-btn--sm tb-btn--ghost" data-init="' + esc(x.path) + '" data-dst="' + esc(g.path) + '" title="從 A 本機複製到 ' + esc(g.path) + '">從 A 初始化到 ' + esc(base(g.path)) + '</button>';
+          }).join('') + '</span>' : '';
+        }
+        return '<li class="gr-sub' + (x.initialized ? '' : ' is-disabled') + '"><label class="tb-check"><input type="checkbox" data-p="' + esc(x.path) + '"' +
+          (x.initialized ? (on ? ' checked' : '') : ' disabled') + '><span class="tb-mono">' + esc(x.path) + '</span></label>' + right + '</li>';
+      }).join('') : '<li class="tb-small tb-muted">沒有符合的 Submodule</li>';
+      var ini = initSubs().length;
+      $('#subsFoot').textContent = '共 ' + subsAll.length + ' 個 · 已選 ' + dlgSel.size + '／' + ini + ' 個已初始化' + (subsAll.length - ini ? ' · A 沒有初始化的 ' + (subsAll.length - ini) + ' 個不能選' : '');
+    }
+    $('#subsBtn').onclick = function () {
+      dlgSel = new Set(selectedSubs().map(function (p) { return p.toLowerCase(); }));
+      $('#subsQ').value = '';
+      renderSubsDialog();
+      tbDialog('#dlgSubs').open().then(function (v) {
+        if (v !== 'ok') return;
+        subSel = dlgSel.size === initSubs().length ? null : new Set(dlgSel);
+        changed(false);
+      });
+    };
+    $('#subsQ').addEventListener('input', renderSubsDialog);
+    $('#subsList').addEventListener('change', function (e) {
+      var p = e.target.dataset.p; if (!p) return;
+      if (e.target.checked) dlgSel.add(p.toLowerCase()); else dlgSel.delete(p.toLowerCase());
+      renderSubsDialog();
     });
-    html += '</tbody></table></div>';
-    const skipped = d.skipped || [];
-    if (skipped.length) {
-      html += '<details><summary>' + ICONS.chevronRight + '跳過的 Submodule（' + skipped.length + ' 個）</summary><ul>' +
-        skipped.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ul></details>';
+    $('#subsAll').onclick = function () { initSubs().forEach(function (x) { if (!$('#subsQ').value || x.path.toLowerCase().indexOf($('#subsQ').value.trim().toLowerCase()) >= 0) dlgSel.add(x.path.toLowerCase()); }); renderSubsDialog(); };
+    $('#subsNone').onclick = function () { dlgSel.clear(); renderSubsDialog(); };
+    $('#subsReval').onclick = function () { validate(true).then(function () { if (dlgSel) renderSubsDialog(); }); };
+    $('#subsList').addEventListener('click', function (e) {
+      var b = e.target.closest('[data-init]'); if (!b) return;
+      b.disabled = true; b.innerHTML = ic('loader', 14).replace('<svg', '<svg class="gr-spin"') + '初始化中…';
+      var path = b.dataset.init, dst = b.dataset.dst;
+      api('/api/submodule/init-from-a', { src: src.value.trim(), dst: dst, path: path }).then(function (r) {
+        if (r.json && r.json.ok) { tbToast(r.json.message || ('已在 ' + base(dst) + ' 初始化 ' + path), { kind: 'ok' }); dlgSel.add(path.toLowerCase()); }
+        else tbToast((r.json && (r.json.message || r.json.error)) || r.text || '初始化失敗', { kind: 'danger' });
+        return validate(true);
+      }).then(function () { renderSubsDialog(); });
+    });
+
+    /* ---- 預覽 ---- */
+    function previewBody() {
+      if (!val || !val.src || !val.src.ok || validating) return { why: validating ? '驗證中…' : (src.value.trim() ? 'A 不能用，先修正來源' : '先填來源 Repo') };
+      var g = goodRows();
+      if (!g.length) return { why: dsts.some(function (d) { return d.trim(); }) ? '沒有可以同步的目的 Repo' : '加一個目的 Repo' };
+      var o = $('#optOrigin').checked, h = $('#optHeads').checked;
+      if (!o && !h) return { why: '「origin 分支」和「備份 A 的本地分支」至少要開一個' };
+      var body = { src: src.value.trim(), dstList: g.map(function (x) { return x.path; }), includeOrigin: o, includeHeads: h,
+        headsPrefix: $('#optHeadsPrefix').value.trim(), recurse: $('#optRecurse').checked, overwrite: $('#optOverwrite').checked };
+      if (body.recurse && subsAll.length) body.submodules = selectedSubs();
+      return { body: body, key: JSON.stringify(body) };
     }
-    html += '</details>';
-    wrap.insertAdjacentHTML('beforeend', html);
-  });
-  // 「全部收合／全部展開」只在有 2 個以上可收合區塊時出現
-  updDstToggleBtn();
-  $('sync-force-origin').classList.toggle('hidden', !anyMismatch);
-  $('sync-force-origin-cb').checked = false;
-  const total = result.totalAdd + result.totalUpdate;
-  $('sync-apply').disabled = total === 0;
-  const applyBtn = $('sync-apply');
-  applyBtn.textContent = total === 0 ? '無需更新' : ('執行同步（' + total + ' 筆）');
-  applyBtn.classList.toggle('danger', total > 0);   // 無差異時中性灰，不用警示紅
-  applyBtn.classList.toggle('secondary', total === 0);
-}
-
-// ---- 預覽結果：目的 Repo 區塊收合 ----
-function dstSections() {
-  return Array.prototype.slice.call(document.querySelectorAll('#sync-per-dst details.dst-section'));
-}
-function updDstToggleBtn() {
-  const secs = dstSections();
-  const btn = $('dst-collapse-all');
-  if (secs.length < 2) { btn.classList.add('hidden'); return; }
-  btn.classList.remove('hidden');
-  const allOpen = secs.every(function (s) { return s.open; });
-  btn.textContent = allOpen ? '全部收合' : '全部展開';
-}
-$('dst-collapse-all').addEventListener('click', function () {
-  const secs = dstSections();
-  const allOpen = secs.every(function (s) { return s.open; });
-  secs.forEach(function (s) { s.open = !allOpen; });
-  updDstToggleBtn();
-});
-// details 的 toggle 事件不冒泡，用 capture 收來自各區塊標題的收合
-$('sync-per-dst').addEventListener('toggle', function () { updDstToggleBtn(); }, true);
-
-$('sync-force-origin-cb').addEventListener('change', function () {
-  const btn = $('sync-apply');
-  // 還原路徑的佔位文字（本輪已套用／失敗、套用進行中）代表這輪已有結論或仍在跑：不因勾選 force 放行
-  if (/^(本輪|套用進行中)/.test(btn.textContent)) return;
-  if (previewJobId != null) btn.disabled = !this.checked && !document.getElementById('sync-force-origin').classList.contains('hidden');
-});
-
-$('sync-apply').addEventListener('click', async function () {
-  if (previewJobId == null) return;
-  if (oneclickRunning) { alert('一鍵同步進行中，請等它結束'); return; }
-  // action 列的 force 勾選（預先同意）與預覽面板內的 forceOrigin 擇一即可
-  const force = $('sync-force-always-cb').checked ||
-    (!$('sync-force-origin').classList.contains('hidden') && $('sync-force-origin-cb').checked);
-  const ab = {
-    jobId: previewJobId,
-    forceOrigin: force,
-    dstList: dstRowPairs().map(function (p) { return p.path; }),
-    headsPrefix: $('sync-heads-prefix').value.trim()   // 與預覽時不一致會 planStale（plan 的 To 依預覽命名空間算）
-  };
-  if (subsListReady()) ab.submodules = checkedSubPaths();
-  setJobBadge('等待指令中', 'busy');   // 送出前先離開上輪終態（與 help 的徽章說明一致）
-  const r = await apiPost('/api/sync/apply', ab);
-  if (r.status === 409) { showJobPanel(); setJobBadge('待機', 'idle'); alert('已有工作進行中'); return; }
-  if (r.status === 400 && r.json && r.json.error === 'originMismatch') {
-    setJobBadge('待機', 'idle');
-    let msg = '以下目的 Repo 的 origin URL 與 A 不同：';
-    (r.json.mismatchDsts || []).forEach(function (d) { msg += '\n  ' + d; });
-    msg += '\nA: ' + r.json.originA + '\nB: ' + r.json.originB + '\n\n請勾選「forceOrigin」再執行。';
-    alert(msg);
-    return;
-  }
-  if (r.status === 400 && r.json && r.json.error === 'planStale') {
-    setJobBadge('待機', 'idle');
-    alert(r.json.reason === 'headsPrefix'
-      ? '備份命名空間與預覽時不一致，請重新預覽。'
-      : '目的 Repo 清單或 Submodule 勾選與預覽時不一致，請重新預覽。');
-    previewJobId = null;
-    $('sync-apply').disabled = true;
-    return;
-  }
-  if (!r.json || !r.json.jobId) { setJobBadge('待機', 'idle'); alert(r.text || '啟動同步失敗'); return; }
-  $('sync-apply').disabled = true;
-  saveFlowSnapshot({ applyJobId: r.json.jobId });   // 記下這輪套用：重整後可回復「進行中／已套用」狀態
-  clearOneclickIntent();   // 手動套用＝同一組合已自行執行：一鍵意圖除役，避免自動重掃後又接續一鍵
-  watchJob(r.json.jobId);
-});
-
-// ---------- Fetch ----------
-$('fetch-start').addEventListener('click', function () {
-  if (!$('fetch-a').value.trim()) { alert('請輸入 Repo A 路徑'); return; }
-  $('fetch-confirm-bar').classList.remove('hidden');
-});
-$('fetch-confirm-no').addEventListener('click', function () {
-  $('fetch-confirm-bar').classList.add('hidden');
-});
-$('fetch-confirm-yes').addEventListener('click', async function () {
-  $('fetch-confirm-bar').classList.add('hidden');
-  if (oneclickRunning) { alert('一鍵同步進行中，請等它結束'); return; }
-  setJobBadge('等待指令中', 'busy');   // 送出前先離開上輪終態
-  const r = await apiPost('/api/fetch/start', {
-    repoA: $('fetch-a').value.trim(),
-    repoB: $('fetch-b').value.trim(),
-    prune: $('fetch-prune').checked,
-    recurse: $('fetch-recurse').checked,
-    confirm: true
-  });
-  if (r.status === 409) { showJobPanel(); setJobBadge('待機', 'idle'); alert('已有工作進行中'); return; }
-  if (!r.json || !r.json.jobId) { setJobBadge('待機', 'idle'); alert(r.text || '啟動 Fetch 失敗'); return; }
-  watchJob(r.json.jobId);
-});
-
-// ---------- Worktree ----------
-$('wt-check').addEventListener('click', async function () {
-  const r = await apiPost('/api/worktree/check', {
-    source: $('wt-source').value.trim(),
-    parent: $('wt-parent').value.trim(),
-    folderName: $('wt-folder').value.trim(),
-    branch: $('wt-branch').value.trim(),
-    startingPoint: $('wt-start').value.trim()
-  });
-  if (!r.json) { alert(r.text || '檢查失敗'); return; }
-  $('wt-check-box').classList.remove('hidden');
-  $('wt-check-list').innerHTML = (r.json.items || []).map(function (it) {
-    return '<li class="' + (it.ok ? 'ok' : 'bad') + '">' + (it.ok ? ICONS.check : ICONS.x) + ' ' +
-      esc(it.check) + '：' + esc(it.msg) + '</li>';
-  }).join('');
-  $('wt-warn-list').innerHTML = (r.json.warnings || []).map(function (w) {
-    return '<li>' + ICONS.alert + ' ' + esc(w) + '</li>';
-  }).join('');
-  $('wt-target-line').textContent = r.json.target ? ('預定建立：' + r.json.target) : '';
-  $('wt-create').disabled = !r.json.allOk;
-});
-$('wt-create').addEventListener('click', async function () {
-  if (oneclickRunning) { alert('一鍵同步進行中，請等它結束'); return; }
-  setJobBadge('等待指令中', 'busy');   // 送出前先離開上輪終態
-  const r = await apiPost('/api/worktree/create', {
-    source: $('wt-source').value.trim(),
-    parent: $('wt-parent').value.trim(),
-    folderName: $('wt-folder').value.trim(),
-    branch: $('wt-branch').value.trim(),
-    startingPoint: $('wt-start').value.trim()
-  });
-  if (r.status === 409) {
-    setJobBadge('待機', 'idle');
-    // 與其他 409 分支一致：被工作擋下時展開面板讓使用者看到卡住的作業
-    if (r.text === 'SUBINIT_BUSY') alert('有 Submodule 正在初始化，請等它結束後再建立 Worktree');
-    else { showJobPanel(); alert('已有工作進行中，請等它結束'); }
-    return;
-  }
-  if (!r.json || !r.json.jobId) {
-    setJobBadge('待機', 'idle');
-    let msg = r.text || '建立失敗';
-    if (r.json && r.json.items) msg = r.json.items.join('\n');
-    alert(msg);
-    return;
-  }
-  $('wt-create').disabled = true;
-  watchJob(r.json.jobId);
-});
-
-// ---------- 資料夾瀏覽器（ui-kit tb-dirpicker 共用元件） ----------
-function dpFetchDir(path, opts) {
-  return apiPost('/api/browse', {
-    path: path || '',
-    scan: !!opts.scan, depth: opts.depth || 2, limit: opts.limit || 50
-  }).then(function (r) {
-    if (!r.json) return { error: r.text || '無法讀取' };
-    return r.json;
-  });
-}
-
-function fmOpenFor(input, dirsOnly) {
-  let start = (input.value || '').trim();
-  if (start) {
-    // 從既有路徑的父資料夾開始瀏覽
-    const norm = start.replace(/[\\/]+$/, '');
-    const idx = Math.max(norm.lastIndexOf('\\'), norm.lastIndexOf('/'));
-    if (idx > 1) start = norm.substring(0, idx);
-  }
-  TbDirPicker.open({ start: start, dirsOnly: !!dirsOnly, fetchDir: dpFetchDir }).then(function (picked) {
-    if (!picked) return;
-    input.value = picked;
-    // 選資料夾視同確認：立即觸發驗證（若該框有驗證燈）
-    if (input._vb) vbValidate(input);
-    invalidatePreview();   // 路徑可能已變（來源/目的），舊預覽一律作廢
-  });
-}
-
-document.querySelectorAll('.browse-btn').forEach(function (btn) {
-  if (!btn.dataset.target) return;   // 動態生成的瀏覽按鈕自带 listener
-  btn.addEventListener('click', function () { fmOpenFor($(btn.dataset.target), btn.dataset.dirsOnly === '1'); });
-});
-
-// ---------- 綁定驗證燈（路徑框右內緣） ----------
-// 目的 Repo 列在 addDstRow() 內掛；來源／Fetch／Worktree 框在此掛。
-vbAttach($('sync-src'), 'sync-src', $('sync-src-summary'));
-vbAttach($('fetch-a'), 'plain', $('fetch-a-summary'));
-vbAttach($('fetch-b'), 'plain', $('fetch-b-summary'));
-vbAttach($('wt-source'), 'plain', $('wt-source-summary'));
-
-// ---------- 設定檔（多個設定 + 自動還原上次設定） ----------
-let userTouchedForm = false;      // 尚未還原完成前使用者已動過欄位 -> 放棄自動還原
-let pendingProfileSubs = null;    // 載入設定後待清單重畫完成再套回的 Submodule 勾選
-let profileRestoring = false;     // applyProfileState 填表期間為 true（區分程式填表與使用者操作）
-
-function profileSet(el, v) {
-  if (!el) return;
-  if (el.type === 'checkbox') {
-    if (el.checked !== !!v) { el.checked = !!v; el.dispatchEvent(new Event('change', { bubbles: true })); }
-  } else {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(el, v == null ? '' : String(v));
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-}
-
-function collectProfileState() {
-  const dsts = [];
-  document.querySelectorAll('#sync-dst-rows .dst-row input').forEach(function (i) {
-    const v = i.value.trim();
-    if (v) dsts.push(v);
-  });
-  return {
-    sync: { src: $('sync-src').value.trim(), dsts: dsts,
-            origin: $('sync-origin').checked, heads: $('sync-heads').checked, recurse: $('sync-recurse').checked,
-            headsPrefix: $('sync-heads-prefix').value.trim(), autoResume: $('sync-auto-resume-cb').checked,
-            forceAlways: $('sync-force-always-cb').checked,
-            // 清單尚未建立時存 null：此時 checkedSubPaths() 必為空，存成 [] 會在還原時誤清勾選
-            subs: subsListReady() ? checkedSubPaths() : null },
-    fetch: { a: $('fetch-a').value.trim(), b: $('fetch-b').value.trim(),
-             prune: $('fetch-prune').checked, recurse: $('fetch-recurse').checked },
-    wt: { source: $('wt-source').value.trim(), parent: $('wt-parent').value.trim(), folder: $('wt-folder').value.trim(),
-          branch: $('wt-branch').value.trim(), start: $('wt-start').value.trim() }
-  };
-}
-
-function applyProfileState(st) {
-  if (!st) return;
-  profileRestoring = true;   // 填表觸發的 input/change 不算「使用者動過」（dispatchEvent 為同步）
-  try { applyProfileStateInner(st); } finally { profileRestoring = false; }
-}
-function applyProfileStateInner(st) {
-  const s = st.sync || {}, f = st.fetch || {}, w = st.wt || {};
-  profileSet($('sync-src'), s.src);
-  document.querySelectorAll('#sync-dst-rows .dst-row').forEach(function (r) { r.remove(); });
-  ((s.dsts && s.dsts.length) ? s.dsts : ['']).forEach(function (p) { addDstRow(p); });
-  refreshDstDels();
-  profileSet($('sync-origin'), s.origin !== false);
-  profileSet($('sync-heads'), !!s.heads);
-  profileSet($('sync-recurse'), s.recurse !== false);
-  profileSet($('sync-heads-prefix'), s.headsPrefix || '');
-  profileSet($('sync-auto-resume-cb'), !!s.autoResume);
-  profileSet($('sync-force-always-cb'), !!s.forceAlways);
-  pendingProfileSubs = Array.isArray(s.subs) ? s.subs.slice() : null;
-  profileSet($('fetch-a'), f.a);
-  profileSet($('fetch-b'), f.b);
-  profileSet($('fetch-prune'), !!f.prune);
-  profileSet($('fetch-recurse'), f.recurse !== false);
-  profileSet($('wt-source'), w.source);
-  profileSet($('wt-parent'), w.parent);
-  profileSet($('wt-folder'), w.folder);
-  profileSet($('wt-branch'), w.branch);
-  profileSet($('wt-start'), w.start);
-  $('sync-preview-box').classList.add('hidden');
-  $('sync-subs-details').classList.add('hidden');   // 舊清單屬舊 Repo 狀態，等重新驗證
-  $('subs-toolbar').classList.add('hidden');
-  invalidatePreview();
-}
-
-function profileAutoValidate() {
-  ['sync-src', 'fetch-a', 'fetch-b', 'wt-source'].forEach(function (id) {
-    const el = $(id);
-    if (el._vb && el.value.trim()) vbValidate(el);
-  });
-  // 目的列也要自動亮燈：同步流程的重整還原要等「來源＋所有目的列」驗證到終態，
-  // 少了這步 dst 燈永遠停在 empty，還原只能等 30 秒兜底（使用者看到的就是沒反應）。
-  // 用 batchValidating 壓住「dst 與 src 同路徑」的逐條彈窗（紅燈仍照標）。
-  batchValidating = true;
-  try {
-    dstRowsWithInputs().forEach(function (r) { if (r.input._vb) vbValidate(r.input); });
-  } finally { batchValidating = false; }
-}
-
-// ---- 設定檔彈出面板（分頁列「設定檔」按鈕開啟）----
-function profilePopOpen(show) {
-  const pop = $('profile-pop');
-  if (show) {
-    const r = $('profile-open').getBoundingClientRect();
-    const w = pop.offsetWidth || 288;   // hidden 時 offsetWidth 為 0：以 CSS 寬度估算
-    pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8)) + 'px';
-    pop.style.top = (r.bottom + 6) + 'px';
-  }
-  pop.classList.toggle('hidden', !show);
-  $('profile-open').classList.toggle('active', show);
-}
-let profileToastTimer = null;
-function profileHint(t) {
-  $('profile-hint').textContent = t || '';
-  // 設定面板關著時（例如開頁自動還原），在工作面板上方顯示提示。
-  if (t && $('profile-pop').classList.contains('hidden')) {
-    const el = $('profile-toast');
-    el.textContent = t;
-    el.classList.remove('hidden');
-    if (profileToastTimer) clearTimeout(profileToastTimer);
-    profileToastTimer = setTimeout(function () { el.classList.add('hidden'); }, 2500);
-  } else {
-    // 清空訊息或面板已開（hint 寫在面板內）：順手收起還在倒數的舊 toast
-    if (profileToastTimer) { clearTimeout(profileToastTimer); profileToastTimer = null; }
-    $('profile-toast').classList.add('hidden');
-  }
-}
-$('profile-open').addEventListener('click', function (ev) {
-  ev.stopPropagation();
-  profilePopOpen($('profile-pop').classList.contains('hidden'));
-});
-document.addEventListener('click', function (ev) {
-  if ($('profile-pop').classList.contains('hidden')) return;
-  if (ev.target.closest && (ev.target.closest('#profile-pop') || ev.target.closest('#profile-open'))) return;
-  profilePopOpen(false);
-});
-document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') profilePopOpen(false); });
-window.addEventListener('resize', function () { profilePopOpen(false); });
-
-async function profilesRefresh(selectName) {
-  let items = [];
-  try {
-    const res = await fetch('/api/profiles');
-    const j = await res.json();
-    items = (j && j.items) || [];
-  } catch (e) { /* 伺服器未回應：保留佔位選項 */ }
-  const sel = $('profile-select');
-  const keep = (selectName != null) ? selectName : sel.value;
-  sel.innerHTML = '<option value="">—— 選擇設定檔 ——</option>';
-  items.forEach(function (it) {
-    const o = document.createElement('option');
-    o.value = it.name;
-    o.textContent = it.name;
-    o.title = it.mtime || '';
-    sel.appendChild(o);
-  });
-  sel.value = keep;
-  if (sel.value !== keep) sel.value = '';
-  $('profile-overwrite').disabled = !sel.value;
-  $('profile-delete').disabled = !sel.value;
-}
-
-async function profileSave(name) {
-  const r = await apiPost('/api/profiles/save', { name: name, data: collectProfileState() });
-  if (r.status === 200 && r.json && r.json.ok) {
-    await profilesRefresh(name);
-    profileHint('已儲存「' + name + '」' + (r.json.existed ? '（覆寫舊設定）' : ''));
-  } else {
-    alert('儲存失敗：' + String((r.json && r.json.error) || r.text || ('HTTP ' + r.status)).slice(0, 300));
-  }
-}
-
-$('profile-select').addEventListener('change', async function () {
-  const name = this.value;
-  $('profile-overwrite').disabled = !name;
-  $('profile-delete').disabled = !name;
-  profileHint('');
-  if (!name) return;
-  let j = null;
-  try {
-    const res = await fetch('/api/profiles/get?name=' + encodeURIComponent(name));
-    j = await res.json();
-    if (res.status !== 200 || !j || !j.data) { profileHint('載入失敗'); return; }
-  } catch (e) { profileHint('載入失敗'); return; }
-  applyProfileState(j.data);
-  profileHint('已載入「' + name + '」');
-  profileAutoValidate();
-});
-
-$('profile-save').addEventListener('click', async function () {
-  const name = (prompt('設定檔名稱：', '') || '').trim();
-  if (!name) return;
-  if (name.length > 60) { alert('名稱請以 60 字為限'); return; }
-  if (/[\\/:*?"<>|]/.test(name) || name.indexOf('..') >= 0 || /^[_.]/.test(name)) {
-    alert('名稱不可包含 \\ / : * ? " < > |，且不可用底線或句點開頭');
-    return;
-  }
-  const exists = Array.prototype.some.call($('profile-select').options, function (o) { return o.value === name; });
-  if (exists && !confirm('「' + name + '」已存在，覆寫它嗎？')) return;
-  try { await profileSave(name); }
-  catch (e) { alert('儲存失敗：無法連線到伺服器（' + e.message + '）'); }
-});
-
-$('profile-overwrite').addEventListener('click', function () {
-  const name = $('profile-select').value;
-  if (name) profileSave(name).catch(function (e) { alert('儲存失敗：無法連線到伺服器（' + e.message + '）'); });
-});
-
-$('profile-delete').addEventListener('click', async function () {
-  const name = $('profile-select').value;
-  if (!name) return;
-  if (!confirm('刪除設定檔「' + name + '」？')) return;
-  try {
-    const r = await apiPost('/api/profiles/delete', { name: name });
-    if (r.status === 200) { await profilesRefresh(''); profileHint('已刪除「' + name + '」'); }
-    else alert('刪除失敗：' + (r.text || ('HTTP ' + r.status)));
-  } catch (e) { alert('刪除失敗：無法連線到伺服器（' + e.message + '）'); }
-});
-
-// ---- 「上次設定」自動記錄／開頁自動還原 ----
-let saveLastTimer = null;
-function scheduleSaveLast() {
-  if (profileRestoring) return;   // 還原填表不記 userTouchedForm、也不回寫
-  userTouchedForm = true;
-  if (saveLastTimer) clearTimeout(saveLastTimer);
-  saveLastTimer = setTimeout(function () {
-    saveLastTimer = null;
-    apiPost('/api/profiles/last', { data: collectProfileState() }).catch(function () { });
-  }, 1000);
-}
-const PROFILE_INPUT_IDS = ['sync-src', 'sync-heads-prefix', 'fetch-a', 'fetch-b', 'wt-source', 'wt-parent', 'wt-folder', 'wt-branch', 'wt-start'];
-const PROFILE_CHECK_IDS = ['sync-origin', 'sync-heads', 'sync-recurse', 'sync-force-always-cb', 'sync-auto-resume-cb', 'fetch-prune', 'fetch-recurse'];
-function inProfileField(t) {
-  if (!t || !t.id) return false;
-  if (PROFILE_INPUT_IDS.indexOf(t.id) >= 0 || PROFILE_CHECK_IDS.indexOf(t.id) >= 0) return true;
-  return !!(t.closest && (t.closest('#sync-dst-rows') || t.closest('#sync-subs-list')));
-}
-document.addEventListener('input', function (ev) { if (inProfileField(ev.target)) scheduleSaveLast(); });
-document.addEventListener('change', function (ev) { if (inProfileField(ev.target)) scheduleSaveLast(); });
-
-// 重整／關閉視窗時立即補存尚未送出的內容，消除 1 秒 debounce 的遺失窗口
-// （keepalive 讓 POST 在頁面卸載後仍能送達）
-window.addEventListener('pagehide', function () {
-  if (!saveLastTimer) return;
-  try {
-    clearTimeout(saveLastTimer);
-    saveLastTimer = null;
-    fetch('/api/profiles/last', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Toolbox-Request': '1' },
-      body: JSON.stringify({ data: collectProfileState() }),
-      keepalive: true
-    }).catch(function () { });
-  } catch (e) { }
-});
-
-(async function initProfileRestore() {
-  await profilesRefresh('');
-  try {
-    const res = await fetch('/api/profiles/last');
-    const j = await res.json();
-    if (j && j.data && !userTouchedForm) {
-      applyProfileState(j.data);
-      profileHint('已還原上次設定');
-      profileAutoValidate();
-      // 「上次設定」回填完成是自動接續的另一個評估點：reattach 的 renderPreview
-      // 可能先於這裡跑（當時表單是空的），補這一次才不會漏接。
-      maybeOneclickResume();
+    function schedulePreview(delay) {
+      clearTimeout(pvTimer);
+      var b = previewBody();
+      if (pv && b.key && pv.key === b.key) { api_.wantPreview = false; renderPreview(); return; }
+      pv = null; pvErr = null;
+      renderPreview();
+      if (!b.key) return;
+      pvTimer = setTimeout(runPreview, delay == null ? 500 : delay);
     }
-  } catch (e) { /* 伺服器未回應：維持空表單 */ }
-})();
+    function runPreview() {
+      var b = previewBody();
+      if (!b.key) { renderPreview(); return; }
+      if (pvRun && pvRun.key === b.key) return;
+      if (ST.active && ST.active.kind !== 'sync-preview') { api_.wantPreview = true; renderPreview(); return; }
+      api_.wantPreview = false;
+      var go = function () {
+        return api('/api/sync/preview', b.body).then(function (r) {
+          if (r.status === 409) { api_.wantPreview = true; setTimeout(function () { if (api_.wantPreview && !(ST.active && ST.active.kind !== 'sync-preview')) runPreview(); }, 800); renderPreview(); return; }
+          if (!r.ok || !r.json) { pvErr = errText(r); renderPreview(); return; }
+          pvRun = { id: r.json.jobId, key: b.key, body: b.body };
+          renderPreview();
+          pollPreview(pvRun);
+        });
+      };
+      if (pvRun) { var old = pvRun; pvRun = null; cancelJob(old.id).then(go); } else go();
+    }
+    function pollPreview(run) {
+      api('/api/jobs?id=' + run.id + '&cursor=2147483647').then(function (r) {
+        if (pvRun !== run) return;
+        if (r.status === 404) { pvRun = null; schedulePreview(300); return; }
+        var j = r.json;
+        if (!j || j.state === 'Running') { pvRun.phase = j && j.phase; pvRun.done = j && j.done; pvRun.total = j && j.total; renderPreview(); setTimeout(function () { pollPreview(run); }, 300); return; }
+        pvRun = null;
+        if (j.state === 'Done') {
+          var now = previewBody();
+          if (now.key === run.key) { pv = { jobId: j.id, key: run.key, body: run.body, result: j.result, at: Date.now() }; }
+          else { schedulePreview(0); return; }
+        } else if (j.state === 'Failed') pvErr = j.error || '預覽失敗';
+        renderPreview();
+      }).catch(function () { setTimeout(function () { pollPreview(run); }, 1000); });
+    }
+    api_.wantPreview = false;
+    api_.schedulePreview = schedulePreview;
 
-// ---------- 重整續追 ----------
-// 載入時若記有先前追蹤中的 job，以超大 cursor 探測其狀態（伺服器會 clamp cursor，
-// 只回 state 不吐 log）：仍在進行中就重新 watchJob 續輪詢，否則清掉記錄。
-// 探測期間若使用者已啟動新工作（key 被覆寫）或原工作已結束（key 被清除），放棄續追。
-(function reattachJob() {
-  let saved = null;
-  try { saved = localStorage.getItem(WATCH_STORAGE_KEY); } catch (e) { }
-  if (!saved) return;
-  const id = parseInt(saved, 10);
-  if (!(id > 0)) { forgetWatch(); return; }
-  fetch('/api/jobs?id=' + id + '&cursor=2147483647').then(function (res) {
-    if (!res.ok) return null;              // 伺服器重啟、job 已不存在
-    return res.json();
-  }).then(function (d) {
-    let now = null;
-    try { now = localStorage.getItem(WATCH_STORAGE_KEY); } catch (e) { }
-    if (now !== String(id)) return;        // 期間已啟動別的工作：不搶佔
-    if (d && d.state === 'Running') watchJob(id);
-    else forgetWatch(id);
-  }).catch(function () { forgetWatch(id); });
-})();
-
-// ---------- 重整後還原上一輪預覽／套用狀態 ----------
-// 等「上次設定」把表單填好、且來源與所有目的列驗證燈都到終態（或 30 秒逾時兜底）後，
-// 比對表單與流程快照：一致就以服務端仍存活的預覽 job 重現預覽表格，並依套用 job
-// 狀態決定按鈕（進行中／已套用／失敗都維持停用）。刻意不自動續送 apply——重整不該
-// 讓同步自己跑起來；「一鍵同步中斷」的自動接續由獨立意圖 key 與 maybeOneclickResume
-// 把關（見上方意圖區塊），不在這裡處理。
-(function restoreSyncFlow() {
-  let snap = null;
-  try { snap = JSON.parse(localStorage.getItem(FLOW_STORAGE_KEY) || 'null'); } catch (e) { clearFlowSnapshot(); return; }
-  if (!snap || !(snap.previewJobId > 0) || !Array.isArray(snap.dsts)) { clearFlowSnapshot(); return; }   // 髒資料順手清掉，不讓它滯留
-  let tries = 0;
-  function vbSettled(input) {
-    const s = input._vb;
-    return !!s && (s.status === 'ok' || s.status === 'bad');
-  }
-  function formReady() {
-    if (!vbSettled($('sync-src'))) return false;
-    const rows = dstRowsWithInputs();
-    if (!rows.length) return false;
-    return rows.every(function (r) { return vbSettled(r.input); });
-  }
-  function probeApply(applyId) {
-    fetch('/api/jobs?id=' + applyId + '&cursor=2147483647').then(function (res) {
-      if (!res.ok) return null;   // job 已不在（伺服器重啟過）：維持停用佔位，請使用者重新預覽
-      return res.json();
-    }).then(function (a) {
-      if (!a) return;
-      if (previewJobId !== snap.previewJobId) return;   // 期間已重新預覽／作廢
-      const btn = $('sync-apply');
-      btn.disabled = true;
-      btn.classList.remove('danger');
-      btn.classList.add('secondary');
-      btn.textContent = a.state === 'Running' ? '套用進行中…'
-        : a.state === 'Failed' ? '本輪套用失敗；請重新預覽後再執行'
-        : '本輪已套用；最新差異請重新預覽';
-    }).catch(function () { });
-  }
-  function doRestore() {
-    fetch('/api/jobs?id=' + snap.previewJobId + '&cursor=2147483647').then(function (res) {
-      if (!res.ok) { clearFlowSnapshot(); return null; }   // 伺服器重啟：job 與預覽 plan 都沒了
-      return res.json();
-    }).then(function (d) {
-      if (!d) return;
-      if (d.kind !== 'sync-preview' || d.state !== 'Done' || !d.result) { clearFlowSnapshot(); return; }
-      renderPreview(d.id, d.result);
-      profileHint('已還原上次同步預覽');
-      if (snap.applyJobId > 0) {
-        // 先同步鎖住按鈕：探測要一次 RTT，期間老 plan 還活着，按下去會把同一輪再套一次
-        const btn = $('sync-apply');
-        btn.disabled = true;
-        btn.classList.remove('danger');
-        btn.classList.add('secondary');
-        btn.textContent = '套用進行中…';
-        probeApply(snap.applyJobId);
+    var openState = {};
+    function renderPreview() {
+      var box = $('#previewBody'), b = previewBody();
+      $('#expandAll').hidden = !pv;
+      if (pv) {
+        var mins = Math.round((Date.now() - pv.at) / 60000);
+        $('#previewWhen').textContent = mins < 1 ? '剛剛' : mins + ' 分鐘前';
+        renderResult(box, pv.result, pv.body);
+      } else {
+        $('#previewWhen').textContent = '';
+        var msg, cls = 'gr-empty';
+        if (pvErr) msg = '<div class="tb-callout tb-callout--danger">' + ic('circle-x') + '<div>預覽失敗：' + esc(pvErr) + '</div></div>';
+        else if (!b.key) msg = '<div class="' + cls + '">' + esc(b.why) + '</div>';
+        else if (api_.wantPreview) msg = '<div class="' + cls + '">等目前的工作結束後自動預覽</div>';
+        else {
+          var p = pvRun && pvRun.total ? '（' + n(pvRun.done) + '／' + n(pvRun.total) + ' 個 Repo）' : '';
+          msg = '<div class="' + cls + '">' + ic('loader').replace('<svg', '<svg class="gr-spin"') + ' 預覽中' + p + '…</div>';
+        }
+        box.innerHTML = msg;
       }
-    }).catch(function () { });
-  }
-  const timer = setInterval(function () {
-    tries++;
-    if (previewJobId != null || oneclickRunning) { clearInterval(timer); return; }   // 使用者已自己重跑
-    try { snap = JSON.parse(localStorage.getItem(FLOW_STORAGE_KEY) || 'null'); } catch (e) { snap = null; }
-    if (!snap || !(snap.previewJobId > 0) || !Array.isArray(snap.dsts)) { clearInterval(timer); return; }   // 快照已被新流程清掉／覆蓋
-    const srcV = $('sync-src').value.trim();
-    const matches = flowDstKey([snap.src || '']) === flowDstKey([srcV]) &&
-      flowDstKey(snap.dsts) === flowDstKey(dstRowPairs().map(function (p) { return p.path; }));
-    if (tries > 50) {   // 30 秒兜底：驗證太慢或無 profile 可還原；比對不上就放棄快照
-      clearInterval(timer);
-      if (matches) doRestore(); else clearFlowSnapshot();
-      return;
+      paintDock();
     }
-    if (!srcV || !matches || !formReady()) return;   // 表單尚未還原填好／驗證中：續等
-    clearInterval(timer);
-    doRestore();
-  }, 600);
-})();
+    function sumRunnable(res, force) {
+      var t = { add: 0, upd: 0, dsts: 0, rewind: 0 };
+      (res.perDst || []).forEach(function (d) {
+        if (d.fatal || (d.originMismatch && !force)) return;
+        t.dsts++; t.add += n(d.totalAdd); t.upd += n(d.totalUpdate); t.rewind += n(d.totalRewind);
+      });
+      return t;
+    }
+    function renderResult(box, res, body) {
+      var per = res.perDst || [], force = $('#forceCb').checked;
+      var mis = per.filter(function (d) { return d.originMismatch && !d.fatal; });
+      var T = { add: 0, upd: 0, conf: 0, newer: 0, div: 0, rew: 0 };
+      per.forEach(function (d) {
+        if (d.fatal || (d.originMismatch && !force)) return;
+        T.add += n(d.totalAdd); T.upd += n(d.totalUpdate); T.conf += n(d.totalConflict); T.newer += n(d.totalNewer); T.div += n(d.totalDiverged); T.rew += n(d.totalRewind);
+      });
+      var conflictOnly = T.conf - T.newer - T.div;
+      var skipSub = [];
+      if (T.newer) skipSub.push('B 比較新 ' + T.newer);
+      if (T.div) skipSub.push('分岔 ' + T.div);
+      if (conflictOnly > 0) skipSub.push('衝突 ' + conflictOnly);
+      var misNames = mis.map(function (d) { return base(d.dst); }).join('、');
+      var html = '<div class="tb-metrics gr-metrics">' +
+        metric('ok', '新增', T.add, '新分支') +
+        metric('', '更新', T.upd, T.rew ? '含 ' + T.rew + ' 筆改回 A 的位置' : '往前移動') +
+        metric('warn', '略過', T.conf, skipSub.join('、') || '沒有') +
+        metric('danger', '需要確認', force ? 0 : mis.length, !mis.length ? '沒有' : force ? misNames + ' 已打開一起執行' : misNames + ' 的 origin 不同') + '</div>';
+      html += '<div class="gr-results">' + per.map(function (d, i) { return dstResult(d, i); }).join('') + '</div>';
+      box.innerHTML = html;
+      $$('#previewBody .gr-res').forEach(function (el) {
+        el.addEventListener('toggle', function () { openState[el.dataset.k] = el.open; });
+      });
+    }
+    function metric(kind, label, v, sub) {
+      return '<div class="tb-metric' + (kind ? ' tb-metric--' + kind : '') + '"><span class="tb-metric__label">' + label + '</span><span class="tb-metric__value">' + fmtN(v) + '</span><span class="tb-metric__sub">' + esc(sub) + '</span></div>';
+    }
+    function dstResult(d, i) {
+      var k = normPath(d.dst);
+      var changes = n(d.totalAdd) + n(d.totalUpdate);
+      var open = openState[k] != null ? openState[k] : (d.fatal || d.originMismatch || (i === 0 && (changes || n(d.totalConflict))));
+      var counts = d.fatal ? '<span class="tb-badge tb-badge--danger">無法同步</span>' :
+        (d.originMismatch ? '<span class="tb-badge tb-badge--warn">origin 不同，預設不執行</span>' : '') +
+        '<span class="gr-res__n"><b class="gr-ok">+' + fmtN(d.totalAdd) + '</b> 新增</span><span class="gr-res__n"><b>' + fmtN(d.totalUpdate) + '</b> 更新</span>' +
+        (n(d.totalConflict) ? '<span class="gr-res__n"><b class="gr-warn">' + fmtN(d.totalConflict) + '</b> 略過</span>' : '');
+      var bodyHtml = '';
+      if (d.fatal) bodyHtml += '<div class="tb-callout tb-callout--danger">' + ic('circle-x') + '<div>' + esc(d.fatal) + '</div></div>';
+      if (d.originMismatch) bodyHtml += '<div class="tb-callout tb-callout--warn">' + ic('triangle-alert') + '<div>這個 Repo 的 origin 和 A 不同，可能是 fork。<br><span class="tb-mono tb-small">A：' + esc(d.originA || '（沒有）') + '<br>B：' + esc(d.originB || '（沒有）') + '</span><br>確定要同步的話，打開底部「origin 不同也執行」。</div></div>';
+      var quiet = 0;
+      (d.entries || []).forEach(function (e) {
+        var items = (e.changes && e.changes.items) || [], cs = e.conflicts || [];
+        if (!items.length && !cs.length) { quiet++; return; }
+        bodyHtml += '<div class="gr-res__label">' + esc(e.label) + '<span class="tb-small tb-muted">新增 ' + n(e.add) + '、更新 ' + n(e.update) + (n(e.skipped) ? '、略過 ' + n(e.skipped) : '') + '</span></div>' +
+          '<div class="tb-table-wrap"><table class="tb-table gr-reftable"><thead><tr><th>Ref</th><th>動作</th><th>說明</th></tr></thead><tbody>' +
+          items.map(function (c) {
+            var act = c.action === '新增' ? '<span class="tb-badge tb-badge--ok">新增</span>' :
+              (c.note === 'newer' || c.note === 'diverged') ? '<span class="tb-badge tb-badge--warn">改回 A</span>' : '<span class="tb-badge">更新</span>';
+            var why = c.action === '新增' ? short(c.new) : short(c.old) + ' → ' + short(c.new) + (c.note === 'newer' ? '（B 比較新）' : c.note === 'diverged' ? '（分岔）' : '');
+            return '<tr><td class="tb-mono">' + esc(c.to) + '</td><td>' + act + '</td><td class="tb-mono tb-small">' + esc(why) + '</td></tr>';
+          }).join('') +
+          cs.map(function (c) {
+            var why = c.kind === 'newer' ? 'B 比較新，略過（要以 A 為準請打開上面的開關）' : c.kind === 'diverged' ? '兩邊各自有 commit（分岔），略過' : c.reason;
+            return '<tr><td class="tb-mono">' + esc(c.to) + '</td><td><span class="tb-badge tb-badge--warn">略過</span></td><td class="tb-small gr-why">' + esc(why) + '</td></tr>';
+          }).join('') + '</tbody></table></div>' +
+          (e.changes && e.changes.more ? '<div class="gr-res__more">…另外 ' + fmtN(e.changes.more) + ' 筆沒有列出（畫面只列前 100 筆）</div>' : '');
+      });
+      if (quiet && !d.fatal) bodyHtml += '<div class="gr-res__more">' + (quiet === (d.entries || []).length ? '沒有差異，已經和 A 一樣' : '另外 ' + quiet + ' 個 Repo 沒有差異') + '</div>';
+      if (d.skipped && d.skipped.length) bodyHtml += '<div class="gr-res__label">略過的 Submodule</div><ul class="gr-res__skip">' + d.skipped.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ul>';
+      return '<details class="gr-res' + (d.originMismatch || d.fatal ? ' gr-res--warn' : '') + '" data-k="' + esc(k) + '"' + (open ? ' open' : '') + '>' +
+        '<summary class="gr-res__sum"><span class="gr-res__chev">' + ic('chevron-right', 14) + '</span><b>' + esc(base(d.dst)) + '</b><span class="tb-mono tb-small tb-muted gr-res__path">' + esc(d.dst) + '</span><span class="tb-spacer"></span>' + counts + '</summary>' +
+        '<div class="gr-res__body">' + bodyHtml + '</div></details>';
+    }
+    $('#expandAll').onclick = function () {
+      var all = $$('#previewBody .gr-res'); var open = !all.every(function (d) { return d.open; });
+      all.forEach(function (d) { d.open = open; });
+      this.textContent = open ? '全部收合' : '全部展開';
+    };
 
-// ---------- 一鍵同步的重整自動接續 ----------
-// 判準全在獨立意圖 key（見上方 readOneclickIntent 區塊）：意圖存活（未套用、
-// 10 分鐘內）＋開關開啟＋表單組合與意圖一致＋驗證全綠，才自動觸發「一鍵同步」
-// 按鈕接完整輪——複用現有流程（補驗證、預覽、planStale 防護、origin 不同的
-// 確認彈窗一樣會跑，不會硬同步）。評估點：renderPreview 與「上次設定」還原完成。
-function syncFormsAllOk() {
-  const s0 = $('sync-src')._vb;
-  if (!s0 || s0.status !== 'ok') return false;
-  const rows = dstRowsWithInputs();
-  if (!rows.length) return false;
-  return rows.every(function (r) { const s = r.input._vb; return s && s.status === 'ok'; });
-}
-// ---------- 套用完成後自動重掃預覽 ----------
-// 表格尚未就位時（重整還原中）先等 previewJobId 出現再掃，避免跟 doRestore 打架；
-// 一鍵流程自己會掃（finishJob 已排除），這裡只服務手動套用與重整續追兩個場景。
-let autoRepreviewTimer = null;
-function scheduleAutoRepreview() {
-  if (previewJobId != null && !oneclickRunning) { void startPreviewJob(true); return; }
-  if (autoRepreviewTimer) clearInterval(autoRepreviewTimer);
-  let tries = 0;
-  autoRepreviewTimer = setInterval(function () {
-    tries++;
-    if (oneclickRunning) { clearInterval(autoRepreviewTimer); autoRepreviewTimer = null; return; }   // 使用者改跑一鍵：該流程自己掃
-    if (previewJobId != null) {
-      clearInterval(autoRepreviewTimer); autoRepreviewTimer = null;
-      void startPreviewJob(true);
-      return;
+    /* ---- 底部列 ---- */
+    function paintDock() {
+      var s = src.value.trim(), g = goodRows();
+      var what = [];
+      if ($('#optOrigin').checked) what.push('origin 分支');
+      if ($('#optHeads').checked) what.push('本地分支備份');
+      if ($('#optRecurse').checked && subsAll.length) what.push('Submodule ' + selectedSubs().length + ' 個');
+      $('#dockHead').innerHTML = s ? '<b>' + esc(base(s)) + '</b> → ' + g.length + ' 個 Repo' + (what.length ? ' · ' + esc(what.join('、')) : '') : '還沒填來源與目的 Repo';
+      var force = $('#forceCb').checked, sub, can = false;
+      var busy = ST.active && ST.active.kind !== 'sync-preview';
+      var mis = pv ? (pv.result.perDst || []).filter(function (d) { return d.originMismatch && !d.fatal; }) : [];
+      $('#forceCb').disabled = !mis.length;
+      if (pv) {
+        var t = sumRunnable(pv.result, force);
+        can = t.add + t.upd > 0;
+        sub = can ? '預覽完成：' + t.dsts + ' 個 Repo，新增 ' + fmtN(t.add) + '、更新 ' + fmtN(t.upd) + (n(pv.result.totalConflict) ? '、略過 ' + fmtN(pv.result.totalConflict) : '') + '。' : '沒有要同步的內容。';
+        if (mis.length) sub += force ? mis.map(function (d) { return base(d.dst); }).join('、') + ' 也會一起執行（origin 不同）。' : mis.map(function (d) { return base(d.dst); }).join('、') + ' 的 origin 與 A 不同，這次不執行。';
+      } else {
+        var b = previewBody();
+        sub = pvErr ? '預覽失敗，修正後會自動重算。' : !b.key ? b.why : api_.wantPreview ? '等目前的工作結束後自動預覽。' : '預覽中…';
+      }
+      if (!busy) $('#dockSub').textContent = sub;
+      else if (ST.active.kind === 'sync-apply') $('#dockSub').textContent = '同步中，可以切到別的分頁，完成會通知。';
+      $('#applyBtn').disabled = !can || !!busy;
     }
-    if (tries > 25) { clearInterval(autoRepreviewTimer); autoRepreviewTimer = null; }   // 15 秒內表格沒還原（無快照/放棄還原）：不掃
-  }, 600);
-}
-let oneclickResumeTimer = null;
-function scheduleOneclickResume() {
-  if (oneclickResumeTimer) clearInterval(oneclickResumeTimer);
-  const jobIdAtRender = previewJobId;   // 期間重新預覽/作廢就放棄（新預覽 Done 會再評估一次）
-  let tries = 0;
-  oneclickResumeTimer = setInterval(function () {
-    tries++;
-    if (oneclickRunning || previewJobId !== jobIdAtRender || !$('sync-auto-resume-cb').checked) {
-      clearInterval(oneclickResumeTimer); oneclickResumeTimer = null; return;
+    $('#forceCb').onchange = function () { saveLastSoon(); if (pv) renderPreview(); else paintDock(); };
+    $('#previewBtn').onclick = function () { pv = null; validate(true); };
+    $('#applyBtn').onclick = function () {
+      if (!pv) return;
+      var force = $('#forceCb').checked, t = sumRunnable(pv.result, force);
+      var mis = (pv.result.perDst || []).filter(function (d) { return d.originMismatch && !d.fatal; });
+      var msg = '把 ' + base(pv.body.src) + ' 同步到 ' + t.dsts + ' 個 Repo：新增 ' + fmtN(t.add) + '、更新 ' + fmtN(t.upd) + '。';
+      if (mis.length && !force) msg += mis.map(function (d) { return base(d.dst); }).join('、') + ' 的 origin 不同，這次略過。';
+      if (t.rewind) msg += '其中 ' + t.rewind + ' 筆會把 B 比較新或分岔的分支改回 A 的位置。';
+      var snap = pv;
+      tbConfirm({ title: '執行同步', message: msg, accept: '執行同步', danger: !!t.rewind }).then(function (ok) {
+        if (!ok || pv !== snap) return;
+        startJob('/api/sync/apply', Object.assign({}, snap.body, { jobId: snap.jobId, forceOrigin: force })).then(function (r) {
+          if (r && r.error === 'planStale') { tbToast('條件和預覽時不一樣，已重新預覽', { kind: 'warn' }); pv = null; schedulePreview(0); }
+        });
+      });
+    };
+
+    /* ---- 任何變動 ---- */
+    function changed(needValidate) {
+      renderDsts();
+      if (needValidate) { validating = !!src.value.trim(); renderAll(); validateSoon(false); }
+      else { renderAll(); schedulePreview(400); }
+      saveLastSoon();
     }
-    // 觸發前再確認一次：意圖仍存活（未被本輪套用、未過 TTL）且表單組合未變，
-    // 避免等待期間使用者改路徑或別的標籤頁已套用，過期意圖變成延遲炸彈。
-    const it = readOneclickIntent();
-    if (!it) { clearInterval(oneclickResumeTimer); oneclickResumeTimer = null; return; }
-    if (!formMatchesIntent(it)) {
-      clearOneclickIntent();   // 表單已改：這輪接續語意不成立
-      clearInterval(oneclickResumeTimer); oneclickResumeTimer = null;
-      return;
+    src.addEventListener('input', function () { changed(true); });
+    ['#optHeads', '#optRecurse', '#optOverwrite'].forEach(function (s) { $(s).addEventListener('change', function () { changed(false); }); });
+    $('#optOrigin').addEventListener('change', function () { changed(false); });
+    $('#optHeadsPrefix').addEventListener('input', function () { changed(false); });
+
+    function renderAll() { renderSrc(); renderDsts(); renderSubsSummary(); renderPreview(); }
+
+    api_.refresh = function (force) { pv = null; validate(!!force); };
+    api_.state = function () {
+      return { src: src.value.trim(), dsts: dsts.map(function (d) { return d.trim(); }).filter(Boolean),
+        origin: $('#optOrigin').checked, heads: $('#optHeads').checked, recurse: $('#optRecurse').checked, overwrite: $('#optOverwrite').checked,
+        headsPrefix: $('#optHeadsPrefix').value.trim(), forceAlways: $('#forceCb').checked,
+        subs: subSel === null ? null : Array.from(initSubs().filter(function (x) { return subSel.has(x.path.toLowerCase()); }).map(function (x) { return x.path; })) };
+    };
+    api_.apply = function (s) {
+      s = s || {};
+      src.value = s.src || '';
+      dsts = (s.dsts && s.dsts.length ? s.dsts : ['']).slice();
+      $('#dstList').innerHTML = '';
+      $('#optOrigin').checked = s.origin !== false;
+      $('#optHeads').checked = !!s.heads;
+      $('#optRecurse').checked = s.recurse !== false;
+      $('#optOverwrite').checked = !!s.overwrite;
+      $('#optHeadsPrefix').value = s.headsPrefix || '';
+      $('#forceCb').checked = !!s.forceAlways;
+      subSel = Array.isArray(s.subs) ? new Set(s.subs.map(function (p) { return String(p).toLowerCase(); })) : null;
+      pv = null; val = null; subsAll = [];
+      renderDsts(); validate(false);
+    };
+    api_.tick = function () { if (pv) renderPreview(); };
+    api_.paintDock = paintDock;
+    renderAll();
+    return api_;
+  })();
+  setInterval(Sync.tick, 30000);
+
+  /* ================= Fetch ================= */
+  var Fetch = (function () {
+    var a = $('#fetchA'), b = $('#fetchB'), res = null, seq = 0;
+    function stat(el, kind, text) {
+      el.className = 'gr-stat' + (kind ? ' gr-stat--' + kind : ' tb-muted');
+      el.innerHTML = (kind === 'ok' ? ic('circle-check', 15) : kind === 'bad' ? ic('circle-x', 15) : kind === 'warn' ? ic('triangle-alert', 15) : kind === 'busy' ? ic('loader', 15).replace('<svg', '<svg class="gr-spin"') : '') + '<span title="' + esc(text) + '">' + esc(text) + '</span>';
     }
-    if (syncFormsAllOk()) {
-      clearInterval(oneclickResumeTimer); oneclickResumeTimer = null;
-      profileHint('自動接續同步…');
-      $('sync-oneclick').click();
-      return;
+    var soon = debounce(validate, 450);
+    function validate() {
+      var av = a.value.trim(), bv = b.value.trim(), my = ++seq;
+      res = null; paint();
+      if (!av) return;
+      api('/api/validate', { src: av, dstList: bv ? [bv] : [], force: false }).then(function (r) {
+        if (my !== seq) return;
+        res = r.json || { src: { ok: false, error: errText(r) }, dsts: [] };
+        paint();
+      });
     }
-    if (tries > 50) {   // 30 秒驗證仍不綠：放棄自動接續並除役意圖，留給手動
-      clearOneclickIntent();
-      clearInterval(oneclickResumeTimer); oneclickResumeTimer = null;
+    function paint() {
+      var av = a.value.trim(), bv = b.value.trim();
+      if (!av) stat($('#fetchAStat'), '', '必填');
+      else if (!res) stat($('#fetchAStat'), 'busy', '驗證中…');
+      else if (!res.src.ok) stat($('#fetchAStat'), 'bad', res.src.error || '無法讀取');
+      else stat($('#fetchAStat'), 'ok', res.src.branch + (res.src.head ? ' · ' + res.src.head : '') + ' · origin 分支 ' + fmtN(res.src.originRefs) + ' 個');
+      var d = res && res.dsts && res.dsts[0];
+      if (!bv) stat($('#fetchBStat'), '', '選填');
+      else if (!res) stat($('#fetchBStat'), 'busy', '驗證中…');
+      else if (!d || !d.summary.ok) stat($('#fetchBStat'), 'bad', (d && d.summary.error) || '無法讀取');
+      else if (d.sameCommonDir) stat($('#fetchBStat'), 'warn', '和 A 同一個 Repository，只 Fetch 一次');
+      else stat($('#fetchBStat'), 'ok', d.summary.branch + (d.summary.head ? ' · ' + d.summary.head : ''));
+      var subs = res && res.src.ok ? n(res.src.submodules && res.src.submodules.initialized) : 0;
+      $('#fetchSubDesc').textContent = (res && res.src.ok ? 'A 有 ' + subs + ' 個已初始化；' : '') + '單一 Repo 失敗不影響其他 Repo。';
+      $('#fetchHead').innerHTML = av ? '<b>' + esc(base(av)) + '</b>' + (bv && d && d.summary.ok && !d.sameCommonDir ? ' ＋ <b>' + esc(base(bv)) + '</b>' : '') + ' · git fetch origin' +
+        ($('#fetchPrune').checked ? ' --prune' : '') + ($('#fetchRecurse').checked ? '（含 Submodule）' : '') : '還沒填 A';
+      paintFetchBtn();
     }
-  }, 600);
-}
+    function ready() {
+      var bv = b.value.trim(), d = res && res.dsts && res.dsts[0];
+      return !!(res && res.src.ok && (!bv || (d && d.summary.ok)));
+    }
+    [a, b].forEach(function (el) { el.addEventListener('input', function () { res = null; paint(); soon(); saveLastSoon(); }); });
+    ['#fetchPrune', '#fetchRecurse'].forEach(function (s) { $(s).addEventListener('change', function () { paint(); saveLastSoon(); }); });
+    $('#fetchBtn').onclick = function () {
+      var av = a.value.trim(), bv = b.value.trim(), d = res.dsts && res.dsts[0];
+      var who = base(av) + (bv && !(d && d.sameCommonDir) ? ' 和 ' + base(bv) : '');
+      tbConfirm({ title: '連線到 origin', message: '對 ' + who + ($('#fetchRecurse').checked ? '（含已初始化的 Submodule）' : '') + ' 執行 git fetch origin' + ($('#fetchPrune').checked ? ' --prune' : '') + '？會實際連到遠端。', accept: '開始 Fetch' })
+        .then(function (ok) {
+          if (!ok) return;
+          startJob('/api/fetch/start', { repoA: av, repoB: bv, prune: $('#fetchPrune').checked, recurse: $('#fetchRecurse').checked, confirm: true })
+            .then(function (r) { if (r && r.jobId) tbToast('開始 Fetch，進度看頁首', { kind: 'info', ttl: 2000 }); });
+        });
+    };
+    return {
+      validate: validate, ready: ready,
+      state: function () { return { a: a.value.trim(), b: b.value.trim(), prune: $('#fetchPrune').checked, recurse: $('#fetchRecurse').checked }; },
+      apply: function (f) { f = f || {}; a.value = f.a || ''; b.value = f.b || ''; $('#fetchPrune').checked = !!f.prune; $('#fetchRecurse').checked = f.recurse !== false; validate(); }
+    };
+  })();
+  function paintFetchBtn() {
+    var busy = ST.active && ST.active.kind !== 'sync-preview';
+    $('#fetchBtn').disabled = !(window.FetchReady && FetchReady()) || !!busy;
+  }
+  window.FetchReady = function () { return Fetch.ready(); };
+
+  /* ================= Worktree ================= */
+  var Wt = (function () {
+    var ids = ['#wtSrc', '#wtParent', '#wtFolder', '#wtBranch', '#wtStart'], last = null, seq = 0;
+    var soon = debounce(check, 400);
+    function body() { return { source: $('#wtSrc').value.trim(), parent: $('#wtParent').value.trim(), folderName: $('#wtFolder').value.trim(), branch: $('#wtBranch').value.trim(), startingPoint: $('#wtStart').value.trim() }; }
+    function check() {
+      var b = body(), my = ++seq;
+      if (!b.source) { last = null; $('#wtChecks').innerHTML = '<li class="tb-small tb-muted">填好來源與分支名稱後自動檢查</li>'; $('#wtTargetBox').hidden = true; paintWtBtn(); return; }
+      api('/api/worktree/check', b).then(function (r) {
+        if (my !== seq) return;
+        last = r.json;
+        if (!last) { $('#wtChecks').innerHTML = '<li class="gr-check gr-check--bad">' + ic('circle-x') + '<span>' + esc(errText(r)) + '</span></li>'; paintWtBtn(); return; }
+        $('#wtChecks').innerHTML = (last.items || []).map(function (c) {
+          var k = c.Ok ? 'ok' : 'bad';
+          return '<li class="gr-check gr-check--' + k + '">' + ic(c.Ok ? 'circle-check' : 'circle-x') + '<span>' + esc(c.Check) + (c.Msg && c.Msg !== 'OK' ? '<span class="tb-small tb-muted" title="' + esc(c.Msg) + '">' + esc(c.Msg) + '</span>' : '') + '</span></li>';
+        }).join('') + (last.warnings || []).map(function (w) {
+          return '<li class="gr-check gr-check--warn">' + ic('triangle-alert') + '<span>' + esc(w) + '</span></li>';
+        }).join('');
+        $('#wtTargetBox').hidden = !last.target;
+        $('#wtTarget').textContent = last.target || '';
+        paintWtBtn();
+      });
+    }
+    ids.forEach(function (s) { $(s).addEventListener('input', function () { last = null; paintWtBtn(); soon(); saveLastSoon(); }); });
+    $('#wtCreate').onclick = function () {
+      var b = body(); if (!b.startingPoint) b.startingPoint = 'HEAD';
+      startJob('/api/worktree/create', b).then(function (r) { if (r && r.jobId) tbToast('建立中…', { kind: 'info', ttl: 1500 }); });
+    };
+    return {
+      check: check, ok: function () { return !!(last && last.allOk); },
+      state: function () { var b = body(); return { source: b.source, parent: b.parent, folder: b.folderName, branch: b.branch, start: b.startingPoint }; },
+      apply: function (w) { w = w || {}; $('#wtSrc').value = w.source || ''; $('#wtParent').value = w.parent || ''; $('#wtFolder').value = w.folder || ''; $('#wtBranch').value = w.branch || ''; $('#wtStart').value = w.start || ''; check(); }
+    };
+  })();
+  function paintWtBtn() {
+    var busy = ST.active && ST.active.kind !== 'sync-preview';
+    $('#wtCreate').disabled = !(window.WtOk && WtOk()) || !!busy;
+  }
+  window.WtOk = function () { return Wt.ok(); };
+
+  /* ================= 紀錄 ================= */
+  var LOG = { items: [], sel: null, filter: '*', cursor: 0, liveId: null };
+  var STATE = { Done: ['success', '成功'], Failed: ['failed', '失敗'], Cancelled: ['stopped', '已停止'], Running: ['running', '執行中'], Interrupted: ['stopped', '中斷'] };
+  var ICON = { 'sync-apply': 'refresh-cw', 'sync-preview': 'eye', fetch: 'download', worktree: 'folder-open' };
+  var view = tbLogView('#jobLog', { key: 'grm.log', emptyText: '選一筆紀錄看 Log', rules: [
+    { re: /━━|^\[B\d+\]|^預覽：|^同步：/, cls: 'info' },
+    { re: /fatal|error|錯誤|失敗：|無法|異常|中斷|已停止|已手動停止/i, cls: 'err' },
+    { re: /完成|成功|^\s*(新增|更新)\b/, cls: 'ok' },
+    { re: /略過|skip|warning|警告|有變動/i, cls: 'warn' }
+  ] });
+  var chips = tbChips('#jobChips', { mode: 'single', onChange: function (v) { LOG.filter = v[0] || '*'; renderJobs(); } });
+  function title(j) {
+    var m = j.meta || {};
+    if (j.kind === 'sync-apply' || j.kind === 'sync-preview') return (KIND[j.kind]) + ' · ' + base(m.src) + ' → ' + ((m.dsts && m.dsts.length) || 0) + ' 個 Repo';
+    if (j.kind === 'fetch') return 'Fetch · ' + base(m.repoA) + (m.repoB ? ' ＋ ' + base(m.repoB) : '');
+    if (j.kind === 'worktree') return 'Worktree · ' + base(j.target || m.target);
+    return j.kind;
+  }
+  function summary(j) {
+    if (j.state === 'Running') return '執行中';
+    if (j.error === 'planStale') return '預覽之後 Repo 有變動，沒有套用';
+    if (j.state !== 'Done') return j.error || '';
+    if (j.kind === 'sync-apply') return '套用 ' + fmtN(j.applied) + ' 筆' + (n(j.conflictSkipped) ? '、略過 ' + fmtN(j.conflictSkipped) : '') + (n(j.failedCount) ? '、失敗 ' + j.failedCount : '');
+    if (j.kind === 'sync-preview') return '新增 ' + fmtN(j.totalAdd) + '、更新 ' + fmtN(j.totalUpdate) + '、略過 ' + fmtN(j.totalConflict);
+    if (j.kind === 'fetch') return fmtN(j.targets) + ' 個 Repo' + (n(j.failedCount) ? '，失敗 ' + j.failedCount : '');
+    if (j.kind === 'worktree') return (j.target || '') + (j.branch ? ' · ' + j.branch : '');
+    return '';
+  }
+  function group(t) {
+    var d = String(t || '').slice(0, 10), now = new Date();
+    var td = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
+    var y = new Date(now.getTime() - 864e5), yd = y.getFullYear() + '-' + String(y.getMonth() + 1).padStart(2, '0') + '-' + String(y.getDate()).padStart(2, '0');
+    return d === td ? '今天' : d === yd ? '昨天' : d;
+  }
+  function allJobs() {
+    var list = LOG.items.slice();
+    var a = ST.active;
+    if (a && a.kind !== 'sync-preview' && !list.some(function (x) { return x.id === a.id; })) list.unshift({ id: a.id, kind: a.kind, state: 'Running', startedAt: a.startedAt, meta: LOG.liveMeta && LOG.liveMeta.id === a.id ? LOG.liveMeta.meta : {} });
+    return list;
+  }
+  function failed(j) { return j.state === 'Failed' || j.state === 'Interrupted' || n(j.failedCount) > 0; }
+  function renderJobs() {
+    var all = allJobs();
+    $('#failN').textContent = all.filter(failed).length;
+    var f = LOG.filter;
+    var list = all.filter(function (j) {
+      return f === '*' || (f === 'failed' ? failed(j) : f === 'sync' ? j.kind === 'sync-apply' : j.kind === f);
+    });
+    var g = '';
+    $('#jobList').innerHTML = list.length ? list.map(function (j) {
+      var st = STATE[j.state] || ['stopped', j.state];
+      var gg = group(j.startedAt), head = gg !== g ? '<div class="gr-jgroup">' + esc(g = gg) + '</div>' : '';
+      return head + '<button type="button" class="gr-jitem' + (j.id === LOG.sel ? ' is-active' : '') + '" data-id="' + j.id + '"><span class="gr-jitem__icon gr-jitem__icon--' + st[0] + '">' + ic(ICON[j.kind] || 'history', 15) + '</span>' +
+        '<span class="gr-jitem__t">' + esc(title(j)) + '</span><span class="gr-jitem__r">' + esc(String(j.startedAt || '').slice(11, 16)) + '</span>' +
+        '<span class="gr-jitem__s">' + esc(st[1] + (summary(j) ? ' · ' + summary(j) : '')) + '</span></button>';
+    }).join('') : '<div class="gr-empty">還沒有紀錄</div>';
+    if (list.length && (!LOG.sel || !LOG.userPicked && list[0].id !== LOG.sel)) pickJob(list[0].id);
+  }
+  function loadHistory() {
+    return api('/api/jobs/history').then(function (r) {
+      LOG.items = (r.json && r.json.items) || [];
+      renderJobs();
+      if (LOG.sel && LOG.liveId === LOG.sel && !(ST.active && ST.active.id === LOG.sel)) pickJob(LOG.sel, true);
+    });
+  }
+  function paintDetailHead() {
+    var j = allJobs().filter(function (x) { return x.id === LOG.sel; })[0];
+    if (!j) return;
+    var st = STATE[j.state] || ['stopped', j.state];
+    $('#jdBadge').hidden = false;
+    $('#jdBadge').className = 'tb-badge tb-badge--' + st[0];
+    $('#jdBadge').textContent = st[1];
+    $('#jdTitle').textContent = title(j);
+    var dur = '';
+    if (j.startedAt && j.endedAt) { var s = (new Date(j.endedAt.replace(' ', 'T')) - new Date(j.startedAt.replace(' ', 'T'))) / 1000; if (s >= 0) dur = ' · 花了 ' + (s >= 60 ? Math.floor(s / 60) + ' 分 ' + Math.round(s % 60) + ' 秒' : Math.round(s) + ' 秒'); }
+    var a = ST.active && ST.active.id === j.id ? ST.active : null;
+    $('#jdSub').textContent = (j.startedAt || '') + dur + (a ? ' · ' + (a.phase || '執行中') + (a.total ? '（' + a.done + '／' + a.total + '）' : '') : '');
+    $('#jdStop').hidden = !a;
+    var sm = summary(j);
+    $('#jdSum').innerHTML = j.state === 'Running' ? '' : '<div class="tb-callout' + (failed(j) ? ' tb-callout--danger' : j.state === 'Done' ? '' : ' tb-callout--warn') + '">' + ic(failed(j) ? 'circle-x' : j.state === 'Done' ? 'circle-check' : 'triangle-alert') + '<div>' + esc(sm || st[1]) + '</div></div>';
+  }
+  function pickJob(id, keepLog) {
+    id = +id;
+    var changedSel = LOG.sel !== id;
+    LOG.sel = id;
+    $$('.gr-jitem').forEach(function (b) { b.classList.toggle('is-active', +b.dataset.id === id); });
+    paintDetailHead();
+    if (!changedSel && keepLog && LOG.liveId !== id) return;
+    var live = ST.active && ST.active.id === id;
+    view.clear(); LOG.cursor = 0;
+    if (live) { LOG.liveId = id; tailLive(id); return; }
+    LOG.liveId = null;
+    api('/api/jobs/history/log?id=' + id).then(function (r) {
+      if (LOG.sel !== id) return;
+      if (r.json && r.json.log) view.append(r.json.log.length ? r.json.log : ['（這筆沒有 Log）']);
+      else view.append(['讀不到 Log：' + errText(r)]);
+    });
+  }
+  function tailLive(id) {
+    if (LOG.liveId !== id) return;
+    api('/api/jobs?id=' + id + '&cursor=' + LOG.cursor).then(function (r) {
+      if (LOG.liveId !== id) return;
+      if (r.status === 404) { view.append(['（工作已不在服務的記憶體裡，服務可能重新啟動過）']); LOG.liveId = null; return; }
+      var j = r.json; if (!j) { setTimeout(function () { tailLive(id); }, 800); return; }
+      LOG.liveMeta = { id: id, meta: j.meta };
+      view.append((j.log || []).map(function (l) { return l.m; }));
+      LOG.cursor = j.next;
+      if (j.state === 'Running') setTimeout(function () { tailLive(id); }, 300);
+      else LOG.liveId = null;
+    }).catch(function () { setTimeout(function () { tailLive(id); }, 1000); });
+  }
+  $('#jobList').addEventListener('click', function (e) { var b = e.target.closest('.gr-jitem'); if (b) { LOG.userPicked = true; pickJob(b.dataset.id); } });
+
+  /* ================= 設定檔 ================= */
+  var NAME_BAD = /[\\/:*?"<>|]/;
+  function nameCheck(v) {
+    v = (v || '').trim();
+    if (!v) return '請輸入名稱';
+    if (NAME_BAD.test(v)) return '不能包含 \\ / : * ? " < > |';
+    if (/^[._]/.test(v)) return '不能用底線或句點開頭';
+    return '';
+  }
+  var profSel = $('#profileSel'), profNames = [], restoring = false;
+  function collect() { return { sync: Sync.state(), fetch: Fetch.state(), wt: Wt.state() }; }
+  function applyAll(d) {
+    restoring = true;
+    try { Sync.apply(d.sync); Fetch.apply(d.fetch); Wt.apply(d.wt); } finally { restoring = false; }
+  }
+  var saveLastSoon = debounce(function () {
+    if (restoring) return;
+    api('/api/profiles/last', { data: collect() });
+  }, 800);
+  function loadProfiles(select) {
+    return api('/api/profiles').then(function (r) {
+      profNames = ((r.json && r.json.items) || []).map(function (x) { return x.name; });
+      var cur = select !== undefined ? select : profSel.value || localStorage.getItem('grm.profile') || '';
+      profSel.innerHTML = '<option value="">（未存成設定檔）</option>' + profNames.map(function (nm) { return '<option value="' + esc(nm) + '">' + esc(nm) + '</option>'; }).join('');
+      profSel.value = profNames.indexOf(cur) >= 0 ? cur : '';
+      localStorage.setItem('grm.profile', profSel.value);
+      menu.setItems(menuItems());
+    });
+  }
+  profSel.addEventListener('change', function () {
+    var nm = profSel.value;
+    localStorage.setItem('grm.profile', nm);
+    menu.setItems(menuItems());
+    if (!nm) return;
+    api('/api/profiles/get?name=' + encodeURIComponent(nm)).then(function (r) {
+      if (!r.json || !r.json.data) { tbToast('讀不到設定檔：' + errText(r), { kind: 'danger' }); return; }
+      applyAll(r.json.data); saveLastSoon();
+      tbToast('已載入設定檔「' + nm + '」，正在重新驗證', { kind: 'info', ttl: 2200 });
+    });
+  });
+  function saveAs(nm) {
+    return api('/api/profiles/save', { name: nm, data: collect() }).then(function (r) {
+      if (!r.ok) { tbToast(errText(r), { kind: 'danger' }); return false; }
+      return loadProfiles(nm).then(function () { return true; });
+    });
+  }
+  function promptName(title, value) {
+    return tbPrompt({ title: title, label: '名稱', value: value || '', validate: nameCheck, accept: '儲存' }).then(function (v) { return v == null ? null : v.trim(); });
+  }
+  function menuItems() {
+    var cur = profSel.value;
+    return [
+      { group: '設定檔（路徑、選項、Submodule 勾選）' },
+      { id: 'saveas', label: '另存成新設定檔…', icon: 'save' },
+      { id: 'over', label: cur ? '用目前畫面覆寫「' + cur + '」' : '用目前畫面覆寫', icon: 'copy', disabled: !cur },
+      { id: 'rename', label: '重新命名…', icon: 'signature', disabled: !cur },
+      '-',
+      { id: 'del', label: '刪除這個設定檔', icon: 'trash-2', danger: true, disabled: !cur }
+    ];
+  }
+  var menu = tbMenu('#profileMenu', menuItems(), { onSelect: function (it) {
+    var cur = profSel.value;
+    if (it.id === 'saveas') {
+      promptName('另存成新設定檔', cur ? cur + ' 複本' : '').then(function (nm) {
+        if (!nm) return;
+        var p = profNames.indexOf(nm) >= 0 ? tbConfirm({ title: '覆寫設定檔', message: '「' + nm + '」已經存在，要覆寫嗎？', accept: '覆寫', danger: true }) : Promise.resolve(true);
+        p.then(function (ok) { if (ok) saveAs(nm).then(function (s) { if (s) tbToast('已儲存「' + nm + '」', { kind: 'ok' }); }); });
+      });
+    } else if (it.id === 'over') {
+      saveAs(cur).then(function (s) { if (s) tbToast('已覆寫「' + cur + '」', { kind: 'ok' }); });
+    } else if (it.id === 'rename') {
+      promptName('重新命名設定檔', cur).then(function (nm) {
+        if (!nm || nm === cur) return;
+        if (profNames.indexOf(nm) >= 0) { tbToast('「' + nm + '」已經存在', { kind: 'warn' }); return; }
+        api('/api/profiles/get?name=' + encodeURIComponent(cur)).then(function (r) {
+          var data = r.json && r.json.data; if (!data) { tbToast('讀不到原本的設定檔', { kind: 'danger' }); return; }
+          return api('/api/profiles/save', { name: nm, data: data }).then(function (s) {
+            if (!s.ok) { tbToast(errText(s), { kind: 'danger' }); return; }
+            return api('/api/profiles/delete', { name: cur }).then(function () { return loadProfiles(nm); }).then(function () { tbToast('已改名為「' + nm + '」', { kind: 'ok' }); });
+          });
+        });
+      });
+    } else if (it.id === 'del') {
+      tbConfirm({ title: '刪除設定檔', message: '刪除設定檔「' + cur + '」？畫面上的內容不會清掉。', accept: '刪除', danger: true }).then(function (ok) {
+        if (!ok) return;
+        api('/api/profiles/delete', { name: cur }).then(function (r) {
+          if (!r.ok) { tbToast(errText(r), { kind: 'danger' }); return; }
+          loadProfiles('').then(function () { tbToast('已刪除「' + cur + '」', { kind: 'ok' }); });
+        });
+      });
+    }
+  } });
+
+  /* ================= 啟動 ================= */
+  api('/api/health').then(function (r) { if (r.json && r.json.version) $('#appVer').textContent = r.json.version; });
+  loadProfiles();
+  api('/api/profiles/last').then(function (r) {
+    var d = r.json && r.json.data;
+    if (d) applyAll(d);
+    else { Fetch.validate(); Wt.check(); }
+  });
+  loadHistory();
+  pollState();
+})();
