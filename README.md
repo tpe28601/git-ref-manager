@@ -1,177 +1,56 @@
 # Git Ref Manager
 
-**Git Ref Manager 1.2.4** 是 Windows 上的 Git ref／origin／worktree 管理工具，附 CLI 選單與本機 Web 控制台，支援 Submodule。
+同一個專案有好幾份 clone 時，只要其中一份 fetch 過，就能離線同步到其他幾份，連同 Submodule 一起處理。
 
-它主要解決一件事：**同一個專案在電腦上有好幾份 Clone，卻不想每一份都連網路 fetch 一次。** 只要其中一份（A）fetch 過，就能把 A 的 `origin/*` 離線同步到其他 Clone（B、C…），連同所有 Submodule 一起處理。
+[文件](https://tpe28601.github.io/Dev-Toolbox/git-ref-manager) · [下載最新版](https://github.com/tpe28601/git-ref-manager/releases/latest) · [CHANGELOG](CHANGELOG.md)
 
-> 它是 [Dev-Toolbox](https://github.com/tpe28601/Dev-Toolbox) 的工具之一，可以從 Hub 啟動並嵌入顯示，也可以單獨使用。
+![Git Ref Manager 主畫面](https://tpe28601.github.io/Dev-Toolbox/shots/git-ref-manager/sync-1.png)
 
 ## 功能
 
-| 功能 | 說明 |
-|---|---|
-| **本地同步** | A → 一個或多個 B，離線同步 `refs/remotes/origin/*`。可選擇要不要備份 A 的本地 Branch，也可以遞迴處理 Submodule。 |
-| **Fetch Origin** | 讓兩份 Clone 各自連線 fetch origin，可以加 `--prune`、遞迴 Submodule。 |
-| **Worktree** | 建立新資料夾加新 Branch 的 linked worktree。建立前會檢查名稱、路徑、Branch、起始 Ref，並提出 `.gitmodules` 相關警告。 |
-| **Auto 模式** | 非互動的一鍵同步，適合排程或腳本：同步 `origin/*` 加上所有已初始化的 Submodule，一次判斷衝突。 |
+- **本地同步**：把 A 的 `origin/*` 離線同步到一個或多個 B，執行前先預覽。
+- **Fetch**：讓一份或兩份 clone 各自連線 fetch origin。
+- **Worktree**：在新資料夾簽出新分支，建立前先檢查。
+- **Auto 模式**：不需要互動，適合排程和腳本。
 
-### 安全原則
-
-- **只更新 Git Ref 與必要的 Commit 物件。** 不 push、不 reset、不 checkout、不刪除目的端多出來的 Ref，也不改工作目錄的內容。
-- 更新 `refs/remotes/origin/*` 只影響本機，遠端伺服器不會收到任何 push。
-- 目的端的 origin URL 和 A 不同時，一定會先提醒你，確認後才執行。Auto 模式遇到這種情況會直接中止。
-- 唯一會寫入工作目錄的操作，是 Web 版的「從 A 初始化」Submodule，而且只有你主動按下才會執行（詳見下方）。
+只更新 Git ref 和必要的 commit 物件：不 push、不 reset、不 checkout，也不刪除目的端多出來的 ref。
 
 ## 需求
 
-- Windows 10／11
-- Windows PowerShell 5.1 或 PowerShell 7+
-- [Git for Windows](https://git-scm.com/download/win)（可以在 PowerShell 執行 `git --version`）
-- 不需要管理者權限，不需要安裝其他套件
+- Windows 10 或 11，Windows PowerShell 5.1 或 PowerShell 7 以上。
+- [Git for Windows](https://git-scm.com/download/win)。
+- 不需要系統管理員權限。
+
+## 安裝與更新
+
+- **透過 [Dev-Toolbox Hub](https://github.com/tpe28601/Dev-Toolbox)**：在「管理工具」安裝，更新也由 Hub 管理。
+- **單獨使用**：到 [Releases](https://github.com/tpe28601/git-ref-manager/releases/latest) 下載 ZIP，解壓後執行 `Run-Git-Ref-Manager-Web.bat`。有新版時頁首會出現下載圖示。
 
 ## 快速開始
 
-```bat
-git clone https://github.com/tpe28601/git-ref-manager.git
-cd git-ref-manager
-```
+1. 執行 `Run-Git-Ref-Manager-Web.bat`，瀏覽器會開啟網頁（預設 port 8756）。
+2. 在「本地同步」填來源 A，新增一個或多個目的 B，預覽會自動出現。
+3. 確認預覽後按「執行同步」。
 
-| 想做的事 | 執行 |
-|---|---|
-| 開 Web 控制台（推薦） | 雙擊 `Run-Git-Ref-Manager-Web.bat`，瀏覽器會自動開啟 |
-| 用 CLI 選單 | 雙擊 `Run-Git-Ref-Manager.bat` |
-| 排程或腳本 | 見下方<Auto 模式> |
-
-第一次使用，建議先拿一份壞了也沒關係的 Clone 測試。
-
-## Web 控制台
-
-啟動後，瀏覽器會開啟 `http://127.0.0.1:8756`。
-
-- 8756 不能用時，會往上找可用的 port（最多找 20 個）。都不行就請系統分配一個空的 port。實際網址會印在視窗上。
-- 只綁定 `127.0.0.1`，不對外開放。要停止就關掉視窗，或按 `Ctrl+C`。
-- 只接受本機頁面送出的請求，會檢查 `Host`、`Origin` 與 `X-Toolbox-Request` 標頭，所以其他網站的網頁無法替你觸發同步。
-- 主題可以切換淺色、深色、跟隨系統。
-
-### 本地同步
-
-1. 填入來源 Repo A，再按「新增目的 Repo」加入一個或多個 B。填好會自動驗證：A 底下顯示分支、origin、Submodule 數量；每個 B 底下顯示狀態（✓ 可以同步、⚠ origin 和 A 不同、✗ 無法使用與原因）。
-2. 在「同步什麼」打開要同步的項目：origin 分支、備份 A 的本地分支（命名空間可自訂，預設 `refs/sync/source-heads`；換命名空間後舊路徑的備份不會再更新，要清理請自行 `git update-ref -d`）、Submodule 一起同步（按「選擇…」逐顆勾選）。
-3. 「B 比較新或分岔時也以 A 為準」預設關閉：B 的分支比 A 新、或兩邊各自有 commit 時會略過並列出來。打開後一律改成 A 的位置。
-4. 條件齊全就會自動預覽，改了任何條件會自動重算。預覽顯示新增、更新、略過、需要確認 4 個數字，每個目的 Repo 可以展開看每個 ref 的變動和略過原因。
-5. 按底部「執行同步」，確認一次就開始。執行前會檢查 A、B 從預覽之後有沒有變動，有變就不套用並自動重新預覽。B 的 origin 和 A 不同時預設不執行，要一起做請打開「origin 不同也執行」。
-
-**從 A 初始化 Submodule**：B 的某個 Submodule 還沒初始化、但 A 已經初始化時，Submodule 對話框裡會出現「從 A 初始化到 …」按鈕。它會用 A 的本機複製在 B 裡 clone 並 checkout 這個 Submodule，全程離線。完成後這個 Submodule 的 origin 維持原本的遠端，並帶入 A 的 origin 分支，之後同步會照常處理。
-
-### 其他
-
-- **設定檔**：在頁首選設定檔；「⋯」選單可以另存、覆寫、改名、刪除。設定檔包含三個分頁的路徑、選項和 Submodule 勾選。任何變更也會自動記成「上次設定」，重新打開頁面時自動還原。
-- **工作**：預覽、同步、Fetch、Worktree 在背景子行程執行，一次只跑一個，頁面不會卡住。執行中頁首會顯示進度膠囊，點一下看 Log，也可以停止。
-- **紀錄**：保留最近 100 筆同步、Fetch、Worktree（自動預覽不記錄），重開伺服器後還查得到。Log 可以搜尋、只顯示符合的行、複製。
-- 頁首「?」是目前分頁的功能說明。
-
-## CLI 選單
-
-```
-[1] 本機 A → 多個目的 Repo 同步 Ref（可含遞迴 Submodule，離線）
-[2] 兩份 Repo 各自 Fetch origin（可含遞迴 Submodule，需網路）
-[3] 建立 Worktree（共用 origin/*）
-[4] Auto：同步 origin/* ＋ 所有 Submodule（可多個目的，彙總預覽，一次確認）
-```
-
-## Auto 模式（排程／腳本）
+命令列選單用 `Run-Git-Ref-Manager.bat`，腳本用 Auto 模式：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File Git-Ref-Manager.ps1 `
-  -Src C:\src\sample -Dst C:\src\sample_2 -Auto -Yes
-
-# 多個目的端（分號分隔，可與 -Dst 併用，會自動去重）
-powershell -NoProfile -ExecutionPolicy Bypass -File Git-Ref-Manager.ps1 `
-  -Src C:\src\sample -DstList "C:\src\sample_2;C:\src\sample_3" -Auto -Yes
+powershell -NoProfile -ExecutionPolicy Bypass -File Git-Ref-Manager.ps1 -Src C:\src\sample -Dst C:\src\sample_2 -Auto -Yes
 ```
 
-| 參數 | 說明 |
-|---|---|
-| `-Src` | 來源 Repo A |
-| `-Dst`／`-DstList` | 目的 Repo；`-DstList` 用分號分隔多個 |
-| `-Auto -Yes` | 非互動執行（兩個一起用，而且一定要指定 `-Src` 和目的端） |
-| `-BackupHeads` | 一併把 A 的本地 Branch 備份到 `refs/sync/source-heads/*` |
-| `-Version`／`-Help` | 顯示版本／用法 |
+第一次使用，建議先拿一份壞了也沒關係的 clone 測試。
 
-**Exit code**
+## 文件
 
-| 代碼 | 意義 |
-|---|---|
-| 0 | 全部成功 |
-| 1 | 失敗 |
-| 2 | 成功，但有略過的項目（D/F 衝突、跳過的 Submodule） |
-| 3 | 參數不正確 |
-| 5 | 環境不符（找不到 git） |
-
-排程範例（每天 09:00）：
-
-```bat
-schtasks /Create /TN "SyncRepoRefs" /SC DAILY /ST 09:00 /F ^
-  /TR "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Tools\git-ref-manager\Git-Ref-Manager.ps1 -Src C:\src\sample -Dst C:\src\sample_2 -Auto -Yes"
-```
-
-## Web 伺服器參數
-
-```powershell
-.\Git-Ref-Manager-Web.ps1 [-Port 8756] [-OpenBrowser] [-DataDir <路徑>] [-ParentPid <pid>] [-HubOrigin <url>]
-```
-
-| 參數 | 說明 |
-|---|---|
-| `-Port` | 指定 port；有指定時只試這一個 |
-| `-OpenBrowser` | 啟動後自動開瀏覽器 |
-| `-DataDir` | 資料夾位置（見下方） |
-| `-ParentPid` | 父行程（例如 Dev-Toolbox Hub）結束時，自動關閉 |
-| `-HubOrigin` | Hub 的實際網址，允許它嵌入本頁 |
-
-啟動成功時，stdout 第一行會印出 `READY http://127.0.0.1:<port>`。
+- [常用操作](https://tpe28601.github.io/Dev-Toolbox/git-ref-manager#常用操作)、[設定說明](https://tpe28601.github.io/Dev-Toolbox/git-ref-manager#設定說明)
+- [CLI 與 Auto 模式](https://tpe28601.github.io/Dev-Toolbox/git-ref-manager#cli)
+- [已知限制](https://tpe28601.github.io/Dev-Toolbox/git-ref-manager#已知限制)、[疑難排解](https://tpe28601.github.io/Dev-Toolbox/git-ref-manager#疑難排解)
 
 ## 資料存放位置
 
-使用者資料不會放在工具資料夾裡：
+`%LOCALAPPDATA%\DevToolbox\git-ref-manager\`，包含設定檔和最近 100 筆紀錄。可以用環境變數 `DEVTOOLBOX_DATA` 或 `-DataDir` 換位置。
 
-```
-%LOCALAPPDATA%\DevToolbox\git-ref-manager\
-├─ profiles\        Web 版設定檔（<名稱>.json、_last.json）
-└─ history.jsonl    工作歷史（最近 100 筆）
-```
-
-位置的優先順序：`-DataDir`，其次是 `%DEVTOOLBOX_DATA%\git-ref-manager`，最後才是上面的預設位置。
-
-## 已知限制
-
-- **Submodule**：只處理兩邊都已初始化、而且路徑對得上的 Submodule。沒初始化、或兩邊 origin URL 不同的會跳過並回報。同步流程不會自動 clone 或切換版本。
-- **D/F 衝突**：同一個名字在 A 是資料夾、在 B 是分支（例如 A 有 `feature/x`，B 有 `feature`）時，會略過那個 Ref 並回報。要解決，請手動刪掉目的端過時的追蹤 Ref。
-- **只差大小寫的 Ref**（例如 `Alice` 和 `alice`）在 Windows 上沒辦法穩定比對，會一律略過並回報。這是固定的現象，不是操作失敗。
-- `refs/remotes/origin/HEAD` 這類 symbolic ref 一律略過。
-
-## 疑難排解
-
-| 狀況 | 處理 |
-|---|---|
-| 瀏覽器連不上 | 確認啟動視窗還開著，並看視窗上印的實際 port |
-| 啟動時顯示「存取被拒」 | port 可能被 Windows 保留，用 `netsh interface ipv4 show excludedportrange protocol=tcp` 查看；不指定 `-Port` 會自動改用別的 port |
-| 介面更新後沒變 | 按 `Ctrl+F5` 強制重新整理 |
-| git 指令失敗 | 錯誤訊息都會顯示在「紀錄」頁的 Log 裡 |
-
-## 專案結構
-
-```
-Git-Ref-Manager.ps1          CLI 選單／Auto 模式
-Git-Ref-Manager-Web.ps1      Web 控制台伺服器（HttpListener）
-GitRefCore.ps1               共用核心（CLI 與 Web 用同一套邏輯）
-cli-kit.ps1                  CLI 樣式（Dev-Toolbox 同步的複本）
-ui\                          Web 前端（ui-kit 3.0、Lucide 圖標）
-tests\Core.Tests.ps1         Pester 測試
-tool.json                    Dev-Toolbox 工具描述檔
-```
-
-執行測試：
+## 開發與測試
 
 ```powershell
 Invoke-Pester -Path tests
@@ -179,4 +58,4 @@ Invoke-Pester -Path tests
 
 ## 授權
 
-[MIT](LICENSE)。介面圖標來自 [Lucide](https://lucide.dev)（ISC 授權）。
+[MIT](LICENSE)。介面圖示來自 [Lucide](https://lucide.dev)（ISC 授權）。
