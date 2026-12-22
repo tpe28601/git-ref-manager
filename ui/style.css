@@ -67,6 +67,9 @@ a.tb-btn, a.tb-tab { text-decoration: none; }
 .gr-dock__head { font-size: var(--tb-fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gr-dock__prog { display: flex; align-items: center; gap: 10px; }
 .gr-dock__prog[hidden] { display: none; }
+.gr-timing { margin-top: var(--tb-space-3); }
+.gr-timing summary { cursor: pointer; color: var(--tb-muted); font-size: var(--tb-fs-sm); }
+.gr-timing pre { margin: 6px 0; padding: 10px 12px; overflow: auto; border-radius: var(--tb-radius); background: var(--tb-surface-2); color: var(--tb-text); line-height: 1.6; }
 .gr-dock__prog .tb-progress { flex: 1; max-width: 360px; }
 .gr-dock__act { display: flex; align-items: center; gap: var(--tb-space-2); flex: none; }
 .gr-force { font-size: var(--tb-fs-sm); white-space: nowrap; gap: 8px; }

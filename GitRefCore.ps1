@@ -2,6 +2,9 @@
 # 無任何互動提示；長任務由呼叫端包裝。
 # 安全底線：不 push、不刪除 ref、不自動初始化/切換 Submodule。
 
+# git 呼叫次數與時間，給分段計時用
+$script:GitStat = @{ Count = 0; Ms = [double]0 }
+
 function Invoke-Git {
     param(
         [string]$Repo,
@@ -11,10 +14,15 @@ function Invoke-Git {
     # git 正常訊息也走 stderr；必須用 Continue，避免 NativeCommandError 中斷。
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $out = if ($Repo) { & git -C $Repo @GitArgs 2>&1 } else { & git @GitArgs 2>&1 }
         $code = $LASTEXITCODE
-    } finally { $ErrorActionPreference = $prev }
+    } finally {
+        $ErrorActionPreference = $prev
+        $script:GitStat.Count++
+        $script:GitStat.Ms += $sw.Elapsed.TotalMilliseconds
+    }
     $lines = @($out | ForEach-Object { [string]$_ })
     if ($code -ne 0 -and -not $AllowFail) {
         $joined = ($lines | Select-Object -Last 6) -join ' | '
@@ -22,6 +30,30 @@ function Invoke-Git {
     }
     [pscustomobject]@{ Code = $code; Lines = $lines; Text = ($lines -join "`n") }
 }
+
+# ---------------- 分段計時 ----------------
+
+function New-PhaseTimer {
+    return [pscustomobject]@{
+        Watch = [System.Diagnostics.Stopwatch]::StartNew(); Last = [double]0; LastGit = [int]$script:GitStat.Count
+        StartGit = [int]$script:GitStat.Count; StartGitMs = [double]$script:GitStat.Ms
+        Items = [ordered]@{}
+    }
+}
+
+function Add-PhaseTime($Timer, [string]$Name) {
+    # 把「上一次呼叫到現在」的時間記在 $Name；同名的累加
+    if ($null -eq $Timer) { return }
+    $now = $Timer.Watch.Elapsed.TotalMilliseconds
+    if (-not $Timer.Items.Contains($Name)) { $Timer.Items[$Name] = [pscustomobject]@{ Ms = [double]0; Git = 0 } }
+    $it = $Timer.Items[$Name]
+    $it.Ms += $now - $Timer.Last
+    $it.Git += [int]$script:GitStat.Count - $Timer.LastGit
+    $Timer.Last = $now
+    $Timer.LastGit = [int]$script:GitStat.Count
+}
+
+function Format-Seconds([double]$Ms) { return ('{0:0.00} 秒' -f ($Ms / 1000)) }
 
 function Assert-Git {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -88,7 +120,12 @@ function Get-ExistingObjects([string]$Repo, [string[]]$Ids) {
     if ($list.Count -eq 0) { return ,$set }
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    try { $out = $list | & git -C $Repo cat-file --batch-check 2>$null } finally { $ErrorActionPreference = $prev }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try { $out = $list | & git -C $Repo cat-file --batch-check 2>$null } finally {
+        $ErrorActionPreference = $prev
+        $script:GitStat.Count++
+        $script:GitStat.Ms += $sw.Elapsed.TotalMilliseconds
+    }
     foreach ($line in @($out)) {
         $f = ([string]$line) -split ' '
         if ($f.Count -ge 2 -and $f[1] -ne 'missing') { [void]$set.Add($f[0]) }
@@ -96,9 +133,76 @@ function Get-ExistingObjects([string]$Repo, [string[]]$Ids) {
     return ,$set
 }
 
-function Test-IsAncestor([string]$Repo, [string]$Old, [string]$New) {
-    $r = Invoke-Git -Repo $Repo -GitArgs @('merge-base', '--is-ancestor', $Old, $New) -AllowFail
-    return ($r.Code -eq 0)
+function Get-RefDirections([string]$Repo, $Pairs, $Cache) {
+    # 判斷每組 OldId → ObjectId 的方向：forward（往前）／newer（舊值比較新）／diverged（分岔）。
+    # 每組只要一次 merge-base，同時跑 8 個。同兩個 commit 的關係不會變，結果記在 $Cache（Dictionary）重複使用。
+    $out = @{}
+    $todo = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($p in @($Pairs)) {
+        $k = "$($p.OldId) $($p.ObjectId)"
+        if ($out.ContainsKey($k)) { continue }
+        if ($null -ne $Cache -and $Cache.ContainsKey($k)) { $out[$k] = $Cache[$k]; continue }
+        $out[$k] = 'diverged'
+        $todo.Add($p) | Out-Null
+    }
+    if ($todo.Count -eq 0) { return $out }
+    # 淺層 clone 看不到完整歷史，「不是祖先」之後可能會變，只記確定的結果
+    $sh = Invoke-Git -Repo $Repo -GitArgs @('rev-parse', '--is-shallow-repository') -AllowFail
+    $full = ($sh.Code -eq 0 -and (@($sh.Lines) -contains 'false'))
+    $exe = [string](@(Get-Command git -CommandType Application)[0].Source)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt $todo.Count; $i += 8) {
+        $running = New-Object 'System.Collections.Generic.List[object]'
+        for ($n = $i; $n -lt [Math]::Min($i + 8, $todo.Count); $n++) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = "merge-base $($todo[$n].OldId) $($todo[$n].ObjectId)"
+            $psi.WorkingDirectory = $Repo
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $running.Add([pscustomobject]@{ Pair = $todo[$n]; Proc = [System.Diagnostics.Process]::Start($psi) }) | Out-Null
+        }
+        foreach ($r in $running) {
+            $base = $r.Proc.StandardOutput.ReadToEnd().Trim()
+            [void]$r.Proc.StandardError.ReadToEnd()
+            $r.Proc.WaitForExit()
+            $code = $r.Proc.ExitCode
+            $r.Proc.Dispose()
+            $script:GitStat.Count++
+            if ($code -ne 0 -and $code -ne 1) { continue }   # 讀不到物件：當作分岔（略過），不記
+            $note = if ($base -eq [string]$r.Pair.OldId) { 'forward' } elseif ($base -eq [string]$r.Pair.ObjectId) { 'newer' } else { 'diverged' }
+            $k = "$($r.Pair.OldId) $($r.Pair.ObjectId)"
+            $out[$k] = $note
+            if ($null -ne $Cache -and ($full -or $note -ne 'diverged')) { $Cache[$k] = $note }
+        }
+    }
+    $script:GitStat.Ms += $sw.Elapsed.TotalMilliseconds
+    return $out
+}
+
+function Read-DirectionCache([string]$Path) {
+    # 每行「舊 commit 新 commit 結果」，只有 SHA
+    $d = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
+    try {
+        if ($Path -and (Test-Path -LiteralPath $Path)) {
+            foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
+                if ($line -cmatch '^([0-9a-f]{40,64} [0-9a-f]{40,64}) (forward|newer|diverged)$') { $d[$matches[1]] = $matches[2] }
+            }
+        }
+    } catch { }
+    return ,$d
+}
+
+function Save-DirectionCache([string]$Path, $Cache, [int]$Max = 20000) {
+    if (-not $Path) { return }
+    try {
+        $lines = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($k in $Cache.Keys) { $lines.Add("$k $($Cache[$k])") }
+        if ($lines.Count -gt $Max) { $lines.RemoveRange(0, $lines.Count - $Max) }
+        $tmp = "$Path.$PID.tmp"
+        [System.IO.File]::WriteAllLines($tmp, $lines)
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+    } catch { }   # 存不了只是下次要重算
 }
 
 function Get-Refs([string]$Repo, [string[]]$Namespaces) {
@@ -117,29 +221,77 @@ function Get-Refs([string]$Repo, [string[]]$Namespaces) {
     return $list.ToArray()
 }
 
-function Get-InitializedSubmodulePaths([string]$Repo) {
+function Test-SubmoduleReady([string]$Folder) {
+    # 資料夾裡有沒有自己的 Git Repository（.git 資料夾，或指到存在位置的 .git 檔）。
+    # 沒有的話 git -C 會跑到上層 Repo 去，所以每次使用前都要確認。
+    $dot = Join-Path $Folder '.git'
+    if (Test-Path -LiteralPath $dot -PathType Container) { return (Test-Path -LiteralPath (Join-Path $dot 'HEAD')) }
+    if (-not (Test-Path -LiteralPath $dot -PathType Leaf)) { return $false }
+    try { $line = [string]([System.IO.File]::ReadAllLines($dot) | Select-Object -First 1) } catch { return $false }
+    if ($line -notmatch '^gitdir:\s*(.+?)\s*$') { return $false }
+    $dir = $matches[1]
+    if (-not [System.IO.Path]::IsPathRooted($dir)) { $dir = Join-Path $Folder $dir }
+    return (Test-Path -LiteralPath (Join-Path $dir 'HEAD'))
+}
+
+function Get-InitializedSubmodulePaths([string]$Repo, $Known) {
     # 遞迴列出「已初始化」的 Submodule 相對路徑；未初始化(-)與衝突(U)一律略過。
-    $r = Invoke-Git -Repo $Repo -GitArgs @('submodule','status','--recursive') -AllowFail
-    if ($r.Code -ne 0) { throw "無法讀取 Submodule 清單：$Repo" }
-    $all = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($line in @($r.Lines)) {
-        $value = [string]$line
-        if ($value -notmatch '^([ +\-U])([0-9a-fA-F]{40,64})\s+(.+)$') { continue }
-        $flag = $matches[1]
-        $subpath = ($matches[3] -replace '\s+\([^)]*\)$', '')
-        if ($flag -eq '-' -or $flag -eq 'U') { continue }   # 未初始化/衝突：一律略過
-        $full = Join-Path $Repo $subpath
-        if (-not (Test-Path -LiteralPath $full -PathType Container)) { continue }
-        $inside = Invoke-Git -Repo $full -GitArgs @('rev-parse','--is-inside-work-tree') -AllowFail
-        if ($inside.Code -ne 0 -or -not (@($inside.Lines) -contains 'true')) { continue }
-        if (-not $all.Contains($subpath)) { $all.Add($subpath) | Out-Null }
+    # $Known：剛驗證過的清單（Get-SubmoduleStatusList 的結果），有給就不重掃。
+    $list = if ($null -ne $Known) { @($Known) } else { Get-SubmoduleStatusList $Repo }
+    if ($null -eq $list) { throw "無法讀取 Submodule 清單：$Repo" }
+    return @($list | Where-Object { $_.initialized -and (Test-SubmoduleReady (Join-Path $Repo $_.path)) } | ForEach-Object { [string]$_.path })
+}
+
+function Add-SubmoduleChildren([string]$Repo, [string]$Prefix, $List) {
+    # 直接讀 .gitmodules、設定與 index，結果和 git submodule status --recursive 相同，
+    # 但不必替每個 Submodule 跑 git describe（大 Repo 很慢）。讀不懂就回 $false，由呼叫端改用原本的指令。
+    if (-not (Test-Path -LiteralPath (Join-Path $Repo '.gitmodules') -PathType Leaf)) { return $true }
+    $r = Invoke-Git -Repo $Repo -GitArgs @('config', '-f', '.gitmodules', '--get-regexp', '^submodule\..*\.path$') -AllowFail
+    if ($r.Code -eq 1) { return $true }
+    if ($r.Code -ne 0) { return $false }
+    $nameOf = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
+    foreach ($line in @($r.Lines)) { if ($line -match '^submodule\.(.*?)\.path (.+)$') { $nameOf[$matches[2].TrimEnd('/')] = $matches[1] } }
+    if ($nameOf.Count -eq 0) { return $false }
+    $c = Invoke-Git -Repo $Repo -GitArgs @('config', '--get-regexp', '^submodule\.(.*\.)?(url|active)$') -AllowFail
+    if ($c.Code -ne 0 -and $c.Code -ne 1) { return $false }
+    $url = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $active = [System.Collections.Generic.Dictionary[string,bool]]::new([System.StringComparer]::Ordinal)
+    foreach ($line in @($c.Lines)) {
+        if ($line -match '^submodule\.active( |$)') { return $false }   # 用路徑規則決定，交給 git 判斷
+        if ($line -match '^submodule\.(.*)\.url( |$)') { [void]$url.Add($matches[1]) }
+        elseif ($line -match '^submodule\.(.*?)\.active(?: (.*))?$') { $active[$matches[1]] = (@('false', 'no', 'off', '0') -notcontains [string]$matches[2]) }
     }
-    return @($all.ToArray())
+    $paths = @($nameOf.Keys)
+    $found = New-Object 'System.Collections.Generic.List[object]'
+    for ($i = 0; $i -lt $paths.Count; $i += 100) {
+        $part = @($paths[$i..([Math]::Min($i + 99, $paths.Count - 1))])
+        $l = Invoke-Git -Repo $Repo -GitArgs (@('--literal-pathspecs', '-c', 'core.quotePath=false', 'ls-files', '-s', '--') + $part) -AllowFail
+        if ($l.Code -ne 0) { return $false }
+        foreach ($line in @($l.Lines)) {
+            if ($line -notmatch '^160000 [0-9a-f]+ (\d)\t(.+)$') { continue }
+            $found.Add([pscustomobject]@{ Stage = [int]$matches[1]; Path = $matches[2] }) | Out-Null
+        }
+    }
+    $seen = @{}
+    foreach ($e in $found) {
+        $p = [string]$e.Path
+        if ($seen.ContainsKey($p) -or -not $nameOf.ContainsKey($p)) { continue }
+        $seen[$p] = $true
+        $name = $nameOf[$p]
+        $on = if ($active.ContainsKey($name)) { $active[$name] } else { $url.Contains($name) }
+        $full = Join-Path $Repo $p
+        $ready = ($e.Stage -eq 0 -and $on -and (Test-SubmoduleReady $full))
+        $List.Add([pscustomobject]@{ path = $Prefix + $p; initialized = [bool]$ready }) | Out-Null
+        if ($ready -and -not (Add-SubmoduleChildren $full ($Prefix + $p + '/') $List)) { return $false }
+    }
+    return $true
 }
 
 function Get-SubmoduleStatusList([string]$Repo) {
     # 遞迴列出所有 Submodule 相對路徑與初始化狀態（含未初始化 '-' 與衝突 'U'），供 Web 勾選清單用。
     # 掃描失敗回傳 $null（區別於「沒有 Submodule」的空清單），讓呼叫端能退守或標示。
+    $fast = New-Object 'System.Collections.Generic.List[object]'
+    if (Add-SubmoduleChildren $Repo '' $fast) { return @($fast.ToArray()) }
     $r = Invoke-Git -Repo $Repo -GitArgs @('submodule','status','--recursive') -AllowFail
     if ($r.Code -ne 0) { return $null }
     $seen = @{}
@@ -158,7 +310,9 @@ function Get-SubmoduleStatusList([string]$Repo) {
     return @($list.ToArray())
 }
 
-function Get-RepoSummary([string]$Repo) {
+function Get-RepoSummary([string]$Repo, [bool]$WithDirty = $true) {
+    # WithDirty：要不要算未提交變更（只有來源 A 會顯示，大 Repo 要掃全部檔案）
+    $timer = New-PhaseTimer
     try {
         $root = Get-GitRoot $Repo
         # 分支：detached 或還沒有 commit 時，舊版會把 git 的錯誤訊息當成分支名顯示
@@ -170,8 +324,15 @@ function Get-RepoSummary([string]$Repo) {
         if (-not $branch) { $branch = if ($head) { '(detached)' } else { '(還沒有 commit)' } }
         $oc = Invoke-Git -Repo $root -GitArgs @('for-each-ref', '--format=x', 'refs/remotes/origin') -AllowFail
         $originRefs = @($oc.Lines | Where-Object { $_ -eq 'x' }).Count
-        $st = Invoke-Git -Repo $root -GitArgs @('status','--porcelain') -AllowFail
-        $dirty = @($st.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+        Add-PhaseTime $timer '基本資訊'
+        $dirty = 0
+        if ($WithDirty) {
+            # 只看已追蹤的檔案，也不進 Submodule 裡面找：找新檔案和掃 Submodule 最花時間，而且不影響同步
+            $st = Invoke-Git -Repo $root -GitArgs @('--no-optional-locks', 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=dirty') -AllowFail
+            $dirty = @($st.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
+            Add-PhaseTime $timer 'git status'
+        }
+        $subOk = $true
         $subTotal = 0; $subInit = 0
         $subPaths = @()
         if (Test-Path -LiteralPath (Join-Path $root '.gitmodules')) {
@@ -186,6 +347,7 @@ function Get-RepoSummary([string]$Repo) {
                     if ($l -match '^\s*[ +\-U][0-9a-fA-F]{40,64}') { $subTotal++; if (-not $l.StartsWith('-')) { $subInit++ } }
                 }
                 $subPaths = @()
+                $subOk = $false
             } else {
                 # 計數與 Web 的 Submodule 勾選清單用同一份（遞迴、含巢狀），畫面上的數字才對得起來。
                 # 舊版用「路徑沒有 /」判斷頂層，放在子資料夾的頂層 Submodule（如 Intel/FspBinPkg）會漏算。
@@ -193,19 +355,24 @@ function Get-RepoSummary([string]$Repo) {
                 foreach ($sp in $subPaths) { $subTotal++; if ($sp.initialized) { $subInit++ } }
             }
         }
+        Add-PhaseTime $timer 'Submodule 清單'
         $commonDir = ''
         try { $commonDir = [string](Get-CommonDir $root) } catch { }   # 取得失敗留空，驗證端會退回即時查詢
+        $origin = [string](Get-OriginUrl $root)
+        Add-PhaseTime $timer '基本資訊'
         return [pscustomobject]@{
             path = $root
             ok = $true
             branch = [string]$branch
             head = $head
             originRefs = $originRefs
-            origin = [string](Get-OriginUrl $root)
+            origin = $origin
             dirty = $dirty
             commonDir = $commonDir
             submodules = @{ total = $subTotal; initialized = $subInit }
             submodulePaths = $subPaths
+            submodulesOk = $subOk
+            timing = @($timer.Items.Keys | ForEach-Object { [ordered]@{ name = $_; ms = [int]$timer.Items[$_].Ms; git = [int]$timer.Items[$_].Git } })
         }
     } catch {
         return [pscustomobject]@{ path = $Repo; ok = $false; error = $_.Exception.Message }
@@ -273,7 +440,8 @@ function Find-RefConflicts($Updates, $DstNamesSorted, [System.Collections.Generi
     #   反向：目的端已有 T/xxx，表示 T 在目的端必須是目錄。
     # Windows 的 loose ref 是檔案：大小寫不同也會撞（B 有 origin/Release 檔，就不能再建 origin/release/ 資料夾），
     # 所以上層與子分支都用不分大小寫比對。
-    $clean = @(); $conf = @()
+    $clean = New-Object 'System.Collections.Generic.List[object]'
+    $conf = @()
     $icSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($n in @($DstNamesSorted)) { [void]$icSet.Add([string]$n) }
     $icSorted = New-Object string[] @($DstNamesSorted).Count
@@ -298,9 +466,9 @@ function Find-RefConflicts($Updates, $DstNamesSorted, [System.Collections.Generi
                 $bad = "目的端已有子分支：$($icSorted[$idx])"
             }
         }
-        if ($bad) { $conf += [pscustomobject]@{ To = $t; Reason = $bad; Kind = 'conflict' } } else { $clean += $u }
+        if ($bad) { $conf += [pscustomobject]@{ To = $t; Reason = $bad; Kind = 'conflict' } } else { $clean.Add($u) | Out-Null }
     }
-    return [pscustomobject]@{ Clean = @($clean); Conflicts = @($conf) }
+    return [pscustomobject]@{ Clean = @($clean.ToArray()); Conflicts = @($conf) }
 }
 
 function Test-RefPrefixFormat([string]$Prefix) {
@@ -334,27 +502,38 @@ function Test-RefPrefixFormat([string]$Prefix) {
     return $p
 }
 
-function Get-RefPairUpdates($Src, $Dst, [string[]]$Namespaces, [string]$HeadsPrefix, [bool]$Overwrite = $false) {
+function Get-RefPairUpdates($Src, $Dst, [string[]]$Namespaces, [string]$HeadsPrefix, [bool]$Overwrite = $false, $Shared = $null) {
     # 只計算 A->B 需要的 ref 異動（含 D/F 衝突與大小寫衝突預檢），不做任何寫入。
+    # Shared（可省略）：@{ Timer = 分段計時; Directions = 分支方向快取; SrcRefs = 來源 ref 快取（多個目的 Repo 共用） }
     # HeadsPrefix：refs/heads/* 備份到目的端的命名空間；空白＝預設 refs/sync/source-heads。
     if ([string]::IsNullOrWhiteSpace($HeadsPrefix)) { $HeadsPrefix = 'refs/sync/source-heads' }
     # 大小寫必須用 Ordinal 比對；PowerShell 預設 hashtable 不區分大小寫，
     # 會讓 A 端「僅大小寫不同」的重複 Ref（如 Feature/feature）永遠無法收斂。
-    $srcRefs = @(Get-Refs $Src $Namespaces)
+    $timer = if ($Shared) { $Shared.Timer } else { $null }
+    $srcRefs = $null
+    if ($Shared -and $Shared.SrcRefs.ContainsKey([string]$Src)) { $srcRefs = $Shared.SrcRefs[[string]$Src] }
+    else {
+        $srcRefs = @(Get-Refs $Src $Namespaces)
+        if ($Shared) { $Shared.SrcRefs[[string]$Src] = $srcRefs }
+    }
+    # 目的端全部 ref 只讀一次：比對內容用 origin 和備份命名空間，查名稱衝突用全部
+    $dstRefs = @(Get-Refs $Dst @())
+    Add-PhaseTime $timer '讀 ref 清單'
     $dstExact = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
-    foreach ($r in @(Get-Refs $Dst @('refs/remotes/origin', $HeadsPrefix))) {
+    foreach ($r in $dstRefs) {
+        if (-not ($r.Name.StartsWith('refs/remotes/origin/', [StringComparison]::Ordinal) -or $r.Name -ceq $HeadsPrefix -or $r.Name.StartsWith($HeadsPrefix + '/', [StringComparison]::Ordinal))) { continue }
         if (-not $dstExact.ContainsKey($r.Name)) { $dstExact[$r.Name] = $r.ObjectId }
     }
     # 排序與 Find-RefConflicts 的 BinarySearch 必須用同一個 comparer（Ordinal）。
     # 不可用 Sort-Object：它依 CurrentCulture 排序且大小寫不敏感去重，
     # 例如 @('refs/heads/aa','refs/heads/B') 排序後 ordinal BinarySearch 會找錯位置而漏掉 D/F 衝突。
-    $sorted = Get-OrdinalSortedNames @(Get-Refs $Dst @() | ForEach-Object { [string]$_.Name })
+    $sorted = Get-OrdinalSortedNames @($dstRefs | ForEach-Object { [string]$_.Name })
     $dstAllNames = $sorted
     $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $setIC = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($n in $dstAllNames) { [void]$set.Add($n); [void]$setIC.Add($n) }
     $seenCase = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $updates = @()
+    $updates = New-Object 'System.Collections.Generic.List[object]'
     $caseConf = @()
     foreach ($r in $srcRefs) {
         if (-not [string]::IsNullOrEmpty($r.Symbolic)) { continue }   # 略過 symbolic ref（如 origin/HEAD）
@@ -381,40 +560,42 @@ function Get-RefPairUpdates($Src, $Dst, [string[]]$Namespaces, [string]$HeadsPre
             }
             [void]$seenCase.Add($to)
         }
-        $updates += [pscustomobject]@{ From = $r.Name; To = $to; ObjectId = $r.ObjectId; Action = $action; OldId = $oldId; Note = '' }
+        $updates.Add([pscustomobject]@{ From = $r.Name; To = $to; ObjectId = $r.ObjectId; Action = $action; OldId = $oldId; Note = '' }) | Out-Null
     }
     # 「更新」要分清楚方向：B 的舊值是 A 新值的祖先才是前進；B 比較新（A 太久沒 Fetch）或兩邊分岔
     # （有人 force push）時，照名稱強制覆蓋會把 B 倒退。預設略過並列出來，Overwrite 才以 A 為準。
     $held = @()
     $moved = @($updates | Where-Object { $_.Action -eq '更新' })
+    Add-PhaseTime $timer '找出不同的 ref'
     if ($moved.Count -gt 0) {
+        $known = if ($Shared) { $Shared.Directions } else { $null }
         $inA = Get-ExistingObjects $Src @($moved | ForEach-Object { $_.OldId })
-        $askB = @()
-        foreach ($u in $moved) {
-            if ($inA.Contains($u.OldId)) {
-                if (Test-IsAncestor $Src $u.OldId $u.ObjectId) { $u.Note = 'forward' }
-                elseif (Test-IsAncestor $Src $u.ObjectId $u.OldId) { $u.Note = 'newer' }
-                else { $u.Note = 'diverged' }
-            } else { $askB += $u }   # B 有 A 沒有的 commit：到 B 看它是否已包含 A 的新值
+        $askA = @($moved | Where-Object { $inA.Contains($_.OldId) })
+        $askB = @($moved | Where-Object { -not $inA.Contains($_.OldId) })   # B 有 A 沒有的 commit：到 B 看它是否已包含 A 的新值
+        if ($askA.Count -gt 0) {
+            $dir = Get-RefDirections $Src $askA $known
+            foreach ($u in $askA) { $u.Note = $dir["$($u.OldId) $($u.ObjectId)"] }
         }
         if ($askB.Count -gt 0) {
             $inB = Get-ExistingObjects $Dst @($askB | ForEach-Object { $_.ObjectId })
-            foreach ($u in $askB) {
-                if ($inB.Contains($u.ObjectId) -and (Test-IsAncestor $Dst $u.ObjectId $u.OldId)) { $u.Note = 'newer' } else { $u.Note = 'diverged' }
-            }
+            $both = @($askB | Where-Object { $inB.Contains($_.ObjectId) })
+            $dir = if ($both.Count -gt 0) { Get-RefDirections $Dst $both $known } else { @{} }
+            foreach ($u in $askB) { $u.Note = if ($dir["$($u.OldId) $($u.ObjectId)"] -eq 'newer') { 'newer' } else { 'diverged' } }
         }
+        Add-PhaseTime $timer '判斷分支方向'
         if (-not $Overwrite) {
-            $keep = @()
+            $keep = New-Object 'System.Collections.Generic.List[object]'
             foreach ($u in $updates) {
                 if ($u.Note -eq 'newer') { $held += [pscustomobject]@{ To = $u.To; Reason = 'B 的版本比 A 新（A 可能比較久沒 Fetch），不倒退'; Kind = 'newer' } }
                 elseif ($u.Note -eq 'diverged') { $held += [pscustomobject]@{ To = $u.To; Reason = '兩邊分岔（可能有人 force push），略過'; Kind = 'diverged' } }
-                else { $keep += $u }
+                else { $keep.Add($u) | Out-Null }
             }
             $updates = $keep
         }
     }
-    $rc = Find-RefConflicts $updates $sorted $set
+    $rc = Find-RefConflicts $updates.ToArray() $sorted $set
     $clean = @($rc.Clean | ForEach-Object { @{ From = $_.From; To = $_.To; ObjectId = $_.ObjectId; Action = $_.Action; OldId = $_.OldId; Note = $_.Note } })
+    Add-PhaseTime $timer '檢查名稱衝突'
     return [pscustomobject]@{
         UpdateList = $clean
         Add        = @($clean | Where-Object { $_.Action -eq '新增' }).Count

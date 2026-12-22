@@ -206,3 +206,68 @@ Describe 'Get-RefPairUpdates（前進／B 較新／分岔）' {
         @($m3.UpdateList)[0].Note | Should -Be 'forward'
     }
 }
+
+Describe '預覽加速（Submodule 清單、分支方向、快取、計時）' {
+    BeforeAll {
+        $script:R3 = Join-Path $TestDrive 'fast'
+        New-Item -ItemType Directory -Force -Path $script:R3 | Out-Null
+        function script:New-TestRepo([string]$Name) {
+            $p = Join-Path $script:R3 $Name
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            git -C $p init -q 2>&1 | Out-Null
+            git -C $p config user.email t@example.com; git -C $p config user.name t; git -C $p config commit.gpgsign false
+            Set-Content -Path (Join-Path $p 'f') -Value 1
+            git -C $p add -A 2>&1 | Out-Null; git -C $p commit -q -m c1 2>&1 | Out-Null
+            $p
+        }
+        $script:Sub = New-TestRepo 'sub'
+        $script:Main = New-TestRepo 'main'
+        foreach ($n in 'S1', 'S 2', 'S3') { git -C $script:Main -c protocol.file.allow=always submodule add -q $script:Sub "Pkg/$n" 2>&1 | Out-Null }
+        git -C $script:Main commit -q -m subs 2>&1 | Out-Null
+        git -C $script:Main submodule deinit -q -f 'Pkg/S3' 2>&1 | Out-Null
+        $script:C1 = [string](git -C $script:Sub rev-parse HEAD)
+        git -C $script:Sub commit -q --allow-empty -m c2 2>&1 | Out-Null
+        $script:C2 = [string](git -C $script:Sub rev-parse HEAD)
+        git -C $script:Sub checkout -q --detach $script:C1 2>&1 | Out-Null
+        git -C $script:Sub commit -q --allow-empty -m other 2>&1 | Out-Null
+        $script:C3 = [string](git -C $script:Sub rev-parse HEAD)
+    }
+    It 'Submodule 清單和 git submodule status 一致' {
+        $list = @(Get-SubmoduleStatusList $script:Main)
+        ($list | ForEach-Object { "$($_.path)|$($_.initialized)" }) -join ';' | Should -BeExactly 'Pkg/S 2|True;Pkg/S1|True;Pkg/S3|False'
+    }
+    It 'active=false 的 Submodule 當成沒初始化' {
+        git -C $script:Main config 'submodule.Pkg/S1.active' false
+        try { @(Get-SubmoduleStatusList $script:Main | Where-Object { $_.path -eq 'Pkg/S1' })[0].initialized | Should -BeFalse }
+        finally { git -C $script:Main config --unset 'submodule.Pkg/S1.active' }
+    }
+    It '分支方向：前進、B 較新、分岔；第二次用快取不跑 git' {
+        $cache = [System.Collections.Generic.Dictionary[string, string]]::new()
+        $pairs = foreach ($x in @(@($script:C1, $script:C2), @($script:C2, $script:C1), @($script:C2, $script:C3))) { [pscustomobject]@{ OldId = $x[0]; ObjectId = $x[1] } }
+        [void](Get-RefDirections $script:Sub $pairs $cache)
+        $cache["$($script:C1) $($script:C2)"] | Should -Be 'forward'
+        $cache["$($script:C2) $($script:C1)"] | Should -Be 'newer'
+        $cache["$($script:C2) $($script:C3)"] | Should -Be 'diverged'
+        $r = Get-RefDirections (Join-Path $TestDrive '不存在') $pairs $cache   # 全部命中快取：Repo 不存在也算得出來
+        $r["$($script:C1) $($script:C2)"] | Should -Be 'forward'
+        $r.Count | Should -Be 3
+    }
+    It '方向快取可以存檔再讀回；壞掉的行略過' {
+        $f = Join-Path $TestDrive 'dir.txt'
+        $c = [System.Collections.Generic.Dictionary[string, string]]::new()
+        $c["$($script:C1) $($script:C2)"] = 'forward'
+        Save-DirectionCache $f $c
+        Add-Content -Path $f -Value 'broken line'
+        $r = Read-DirectionCache $f
+        $r.Count | Should -Be 1
+        $r["$($script:C1) $($script:C2)"] | Should -Be 'forward'
+    }
+    It '未提交變更只算已追蹤的檔案，並附上各步驟時間' {
+        Set-Content -Path (Join-Path $script:Main 'untracked.txt') -Value x
+        (Get-RepoSummary $script:Main).dirty | Should -Be 0
+        Set-Content -Path (Join-Path $script:Main 'f') -Value 2
+        $s = Get-RepoSummary $script:Main
+        $s.dirty | Should -Be 1
+        @($s.timing).Count | Should -BeGreaterThan 0
+    }
+}

@@ -92,7 +92,7 @@
         <label class="tb-switch gr-force" title="目的 Repo 的 origin 與 A 不同時仍執行"><input type="checkbox" id="forceCb">origin 不同也執行</label>
         <div class="gr-dock__act">
           <button type="button" class="tb-btn" id="previewBtn"><i data-tb-icon="eye"></i>重新預覽</button>
-          <button type="button" class="tb-btn tb-btn--primary" id="applyBtn" disabled><i data-tb-icon="refresh-cw"></i>執行同步</button>
+          <button type="button" class="tb-btn tb-btn--primary" id="applyBtn" disabled><i data-tb-icon="refresh-cw"></i><span id="applyLabel">執行同步</span></button>
           <button type="button" class="tb-btn tb-btn--danger" id="stopBtn" hidden><i data-tb-icon="square"></i>停止</button>
         </div>
       </div>
@@ -207,6 +207,8 @@
   <div class="tb-dialog__content gr-help">
     <ul data-help="pg-sync">
       <li>填好 A 和 B 會自動驗證並預覽；改了路徑、開關或 Submodule 勾選，預覽會自動重算。</li>
+      <li>不想等預覽，可以先按「預覽完自動開始」。預覽失敗、有衝突或略過的分支、origin 不同、會把 B 改回舊位置，或中途改了條件，都不會自動開始。</li>
+      <li>覺得慢的時候，展開預覽最下面的「各步驟花多久」看時間花在哪；內容沒有路徑，可以直接複製給別人看。</li>
       <li>預覽沒問題就按底部「執行同步」，只會再確認一次。執行時會先確認 A、B 從預覽之後沒有變過，有變就停下來重新預覽。</li>
       <li>衝突（D/F、只差大小寫）一律略過並列出來。B 比較新或兩邊分岔的分支預設也會略過，要以 A 為準請打開「B 比較新或分岔時也以 A 為準」。</li>
       <li>B 的 origin 和 A 不同時，該 Repo 會標「需要確認」，打開底部「origin 不同也執行」才會一起做。</li>

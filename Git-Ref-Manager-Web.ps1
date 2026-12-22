@@ -40,7 +40,7 @@ if (-not $script:PsExe) { $script:PsExe = 'powershell.exe' }
 
 function Get-ValidateResult([pscustomobject]$b, [scriptblock]$Fetcher) {
     # Fetcher 可注入摘要來源（主迴圈快取命中路徑）；預設即時掃描（子行程模式）
-    if (-not $Fetcher) { $Fetcher = { param($p) Get-RepoSummary ([string]$p) } }
+    if (-not $Fetcher) { $Fetcher = { param($p, $isDst) Get-RepoSummary ([string]$p) (-not $isDst) } }
     $s = & $Fetcher ([string]$b.src)
     $errs = @()
     if (-not $s.ok) { $errs += "A：$($s.error)" }
@@ -51,7 +51,7 @@ function Get-ValidateResult([pscustomobject]$b, [scriptblock]$Fetcher) {
     $dstResults = @()
     foreach ($dd in $dstArr) {
         if ([string]::IsNullOrWhiteSpace($dd)) { continue }
-        $d = & $Fetcher $dd
+        $d = & $Fetcher $dd $true
         if (-not $d.ok) { $errs += "B（$dd）：$($d.error)" }
         $same = $null; $match = $null
         if ($s.ok -and $d.ok) {
@@ -245,6 +245,15 @@ function Invoke-PreviewChild($b, $io) {
     $hp = if ($headsPrefix) { $headsPrefix } else { 'refs/sync/source-heads' }
     Write-ChildLog $io ("預覽：{0} → {1} 個目的 Repo（origin={2}、本地分支備份={3}{4}、Submodule={5}{6}{7}）" -f $src, $dstArr.Count, $includeOrigin, $includeHeads,
         $(if ($includeHeads) { "→$hp" } else { '' }), $recurse, $(if ($hasSubFilter) { "，勾選 $($subSet.Count) 個" } else { '' }), $(if ($overwrite) { '，B 較新／分岔也以 A 為準' } else { '' }))
+    $timer = New-PhaseTimer
+    $startMs = 0
+    if ($b.issuedAt) { $startMs = [Math]::Max(0, [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [long]$b.issuedAt) }
+    # 剛驗證過的 Submodule 清單（主程序給的）直接沿用，不再掃一次
+    $knownSubs = @{}
+    foreach ($s in @($b.subLists)) { if ($s) { $knownSubs[[string]$s.path] = @($s.list) } }
+    $shared = @{ Timer = $timer; Directions = (Read-DirectionCache ([string]$b.directionCache)); SrcRefs = @{} }
+    $nCached = $shared.Directions.Count
+    Write-ChildProgress $io '讀取 Repo'
     $rootA = try { Get-GitRoot $src } catch { throw "A：$($_.Exception.Message)" }
     $namespaces = @()
     if ($includeOrigin) { $namespaces += 'refs/remotes/origin' }
@@ -252,9 +261,15 @@ function Invoke-PreviewChild($b, $io) {
     if ($namespaces.Count -eq 0) { throw '沒有選擇要同步的 Ref 類型（origin 分支或本地分支備份至少選一個）。' }
     $urlA = Get-OriginUrl $rootA
     $commonA = Get-CommonDir $rootA
+    Add-PhaseTime $timer '讀 Repo 基本資訊'
     $subsA = @()
+    $setA = @{}      # A 的 Submodule 設定（多個目的 Repo 共用）
+    $scanned = 0
     if ($recurse) {
-        $subsA = @(Get-InitializedSubmodulePaths $rootA)
+        Write-ChildProgress $io '讀取 Submodule'
+        if (-not $knownSubs.ContainsKey($src)) { $scanned++ }
+        $subsA = @(Get-InitializedSubmodulePaths $rootA $knownSubs[$src])
+        Add-PhaseTime $timer '讀 Submodule 清單'
         Write-ChildLog $io "A 已初始化 Submodule：$($subsA.Count) 個"
     }
     # 先列出全部要比對的 Repo 配對，才知道總步數
@@ -274,7 +289,10 @@ function Invoke-PreviewChild($b, $io) {
         if ($pd.OriginMismatch) { Write-ChildLog $io "$tag 兩邊 origin 不同（A：$urlA ／ B：$urlB），預設不執行" }
         $pairs += [pscustomobject]@{ Di = $di; Label = '主 Repo'; SubA = $rootA; SubB = $rootB }
         if (-not $recurse) { continue }
-        $subsB = @(Get-InitializedSubmodulePaths $rootB)
+        Add-PhaseTime $timer '讀 Repo 基本資訊'
+        if (-not $knownSubs.ContainsKey($dRaw)) { $scanned++ }
+        $subsB = @(Get-InitializedSubmodulePaths $rootB $knownSubs[$dRaw])
+        Add-PhaseTime $timer '讀 Submodule 清單'
         $bMap = @{}
         foreach ($q in $subsB) { $bMap[$q.ToLowerInvariant()] = $q }
         $aSet = @{}
@@ -286,10 +304,11 @@ function Invoke-PreviewChild($b, $io) {
             if (-not $bMap.ContainsKey($key)) { $pd.Skipped += [ordered]@{ Path = $p; Reason = 'B 還沒初始化這個 Submodule' }; continue }
             $sa = Join-Path $rootA $p
             $sb = Join-Path $rootB $bMap[$key]
-            $ua = Get-OriginUrl $sa
+            if (-not $setA.ContainsKey($key)) { $setA[$key] = @{ Origin = (Get-OriginUrl $sa); Common = (Get-CommonDir $sa) } }
+            $ua = $setA[$key].Origin
             $ub = Get-OriginUrl $sb
             if (-not (Test-SameGitUrl $ua $ub)) { $pd.Skipped += [ordered]@{ Path = $p; Reason = "兩邊 origin 不同（$ua ／ $ub），避免誤覆蓋" }; continue }
-            if ((Get-CommonDir $sa) -eq (Get-CommonDir $sb)) { $pd.Skipped += [ordered]@{ Path = $p; Reason = '兩邊共用同一個 Submodule Repository，不需同步' }; continue }
+            if ($setA[$key].Common -eq (Get-CommonDir $sb)) { $pd.Skipped += [ordered]@{ Path = $p; Reason = '兩邊共用同一個 Submodule Repository，不需同步' }; continue }
             $pairs += [pscustomobject]@{ Di = $di; Label = "Submodule: $p"; SubA = $sa; SubB = $sb }
         }
         foreach ($q in $subsB) {
@@ -298,17 +317,23 @@ function Invoke-PreviewChild($b, $io) {
             if (-not $aSet.ContainsKey($q.ToLowerInvariant())) { $pd.Skipped += [ordered]@{ Path = $q; Reason = 'A 沒有這個 Submodule（只供參考）' } }
         }
     }
+    Add-PhaseTime $timer '比對 Submodule 設定'
     $io.Total = $pairs.Count
     Write-ChildProgress $io '計算差異'
+    $pairTimes = @()
     foreach ($pr in $pairs) {
-        $m = Get-RefPairUpdates $pr.SubA $pr.SubB $namespaces $headsPrefix $overwrite
+        $t0 = $timer.Watch.Elapsed.TotalMilliseconds
+        $m = Get-RefPairUpdates $pr.SubA $pr.SubB $namespaces $headsPrefix $overwrite $shared
+        $pairTimes += [pscustomobject]@{ Di = $pr.Di; No = $pairTimes.Count; Main = ($pr.Label -eq '主 Repo'); Ms = $timer.Watch.Elapsed.TotalMilliseconds - $t0 }
         $perDst[$pr.Di].Entries += [ordered]@{ Label = $pr.Label; Src = $pr.SubA; Dst = $pr.SubB; UpdateList = @($m.UpdateList); Add = $m.Add; Update = $m.Update; Rewind = $m.Rewind; Conflicts = @($m.Conflicts) }
         $nc = @($m.Conflicts).Count
         Write-ChildLog $io ("[B{0}] {1}：新增 {2}、更新 {3}{4}{5}" -f ($pr.Di + 1), $pr.Label, $m.Add, $m.Update,
             $(if ($m.Rewind) { "（含以 A 為準覆蓋 $($m.Rewind)）" } else { '' }), $(if ($nc) { "、略過 $nc" } else { '' }))
         $io.Done++
         Write-ChildProgress $io
+        Add-PhaseTime $timer '寫 log 與進度'
     }
+    if ($shared.Directions.Count -ne $nCached) { Save-DirectionCache ([string]$b.directionCache) $shared.Directions }
     # 完整 plan（含每筆 ref）給套用用；畫面只拿摘要
     Write-JsonFile (Join-Path $io.Dir 'plan.json') ([ordered]@{ Src = $rootA; Namespaces = $namespaces; HeadsPrefix = $hp; PerDst = $perDst }) 14
     $gAdd = 0; $gUpd = 0; $gConf = 0; $gNewer = 0; $gDiv = 0; $gRew = 0
@@ -338,7 +363,22 @@ function Invoke-PreviewChild($b, $io) {
         }
     }
     Write-ChildLog $io ("預覽完成：{0} 個目的 Repo，新增 {1}、更新 {2}、略過 {3}（origin 不同的目的 Repo 不算在內）" -f $dstArr.Count, $gAdd, $gUpd, $gConf)
+    Add-PhaseTime $timer '整理結果'
+    # 分段計時：只寫時間與次數，不寫路徑或 Repo 名稱，方便直接貼給別人看
+    $gitN = [int]$script:GitStat.Count - $timer.StartGit
+    $timing = @("預覽 $(Format-Seconds ($startMs + $timer.Last))：git $gitN 次、共 $(Format-Seconds ($script:GitStat.Ms - $timer.StartGitMs))；比對 $($pairs.Count) 組 Repo")
+    $timing += "  啟動背景工作：$(Format-Seconds $startMs)"
+    foreach ($k in $timer.Items.Keys) {
+        $it = $timer.Items[$k]
+        $extra = if ($k -eq '讀 Submodule 清單') { $(if ($scanned) { "，重新掃描 $scanned 個 Repo" } else { '，沿用驗證結果' }) } else { '' }
+        $timing += "  ${k}：$(Format-Seconds $it.Ms)（git $($it.Git) 次$extra）"
+    }
+    foreach ($p in @($pairTimes | Sort-Object Ms -Descending | Select-Object -First 3)) {
+        $timing += "  最慢的比對：B$($p.Di + 1) $(if ($p.Main) { '主 Repo' } else { "第 $($p.No + 1) 組（Submodule）" }) $(Format-Seconds $p.Ms)"
+    }
+    foreach ($line in $timing) { Write-ChildLog $io "計時 $line" }
     return [ordered]@{
+        timing = $timing
         perDst = $perJson
         totalAdd = $gAdd; totalUpdate = $gUpd; totalConflict = $gConf; totalNewer = $gNewer; totalDiverged = $gDiv; totalRewind = $gRew
         mismatchCount = @($perDst | Where-Object { $_.OriginMismatch -and -not $_.Fatal }).Count
@@ -920,7 +960,24 @@ $script:ValMaxParallel = 3        # 驗證子行程併行上限（超出的排�
 $script:ValTimeoutSec = 120
 $script:InitTimeoutSec = 1200     # Submodule 初始化從本機複製，大顆也綽綽有餘
 $script:SummaryCache = New-SummaryCache 8   # 驗證摘要短效快取：重整瞬間的重複驗證直接回覆（UI Enter 繞過）
+$script:SubLists = @{}      # 最近驗證到的 Submodule 清單，預覽直接沿用（按「重新預覽」會重掃）
+$script:SubListTtlSec = 120
 $script:RepoMutation = [datetime]::MinValue  # 最近一次 Repo 狀態變更（subinit 結案）：之前派出的驗證不回灌快取
+
+function Set-SubList($Summary) {
+    if ($null -eq $Summary -or -not $Summary.ok -or -not $Summary.submodulesOk) { return }
+    $script:SubLists[(Get-NormalizedRepoKey ([string]$Summary.path))] = [pscustomobject]@{ List = @($Summary.submodulePaths); At = (Get-Date) }
+}
+
+function Get-SubLists([string[]]$Paths) {
+    # 給預覽子行程的清單；沒有或太舊的不給，子行程會自己掃
+    $out = @()
+    foreach ($p in $Paths) {
+        $e = $script:SubLists[(Get-NormalizedRepoKey $p)]
+        if ($e -and ((Get-Date) - $e.At).TotalSeconds -le $script:SubListTtlSec) { $out += [ordered]@{ path = $p; list = @($e.List) } }
+    }
+    return ,$out
+}
 
 function Seed-ValidateCache($op, [string]$Json) {
     # 子行程跑完的摘要餵回主迴圈快取：同波次其他輸入框／數秒內的同路徑驗證
@@ -930,7 +987,8 @@ function Seed-ValidateCache($op, [string]$Json) {
     try { $r = $Json | ConvertFrom-Json } catch { return }
     if ($null -eq $r) { return }
     Set-CachedSummary $script:SummaryCache $r.src
-    foreach ($d in @($r.dsts)) { if ($null -ne $d -and $null -ne $d.summary) { Set-CachedSummary $script:SummaryCache $d.summary } }
+    Set-SubList $r.src
+    foreach ($d in @($r.dsts)) { if ($null -ne $d -and $null -ne $d.summary) { Set-CachedSummary $script:SummaryCache $d.summary; Set-SubList $d.summary } }
 }
 
 function Test-PendingSubInit {
@@ -978,6 +1036,7 @@ function Complete-PendingOp($op, [int]$code, [string]$json) {
             $rq = [System.IO.File]::ReadAllText($op.ReqFile) | ConvertFrom-Json
             if ($null -ne $rq -and -not [string]::IsNullOrWhiteSpace([string]$rq.dst)) {
                 Remove-CachedSummary $script:SummaryCache ([string]$rq.dst)
+                $script:SubLists.Remove((Get-NormalizedRepoKey ([string]$rq.dst)))
             }
         } catch { }   # 請求檔讀不到就只記 mutation，不影響結案
     }
@@ -1362,6 +1421,9 @@ function Route-Request($req, $ctx) {
                 src = $src; dstList = @($dstArr); includeOrigin = [bool]$b.includeOrigin; includeHeads = [bool]$b.includeHeads
                 headsPrefix = $headsPrefix; recurse = [bool]$b.recurse; overwrite = [bool]$b.overwrite
                 hasSubFilter = $hasSubFilter; submodules = $subs
+                subLists = (Get-SubLists (@($src) + $dstArr))
+                directionCache = (Join-Path $script:DataDir 'direction-cache.txt')
+                issuedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
             })
             Send-JsonRaw $ctx ([pscustomobject]@{ jobId = $j.Id })
             return

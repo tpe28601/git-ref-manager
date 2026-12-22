@@ -91,7 +91,7 @@
     $('#fetchBtn').hidden = fetching; $('#fetchStop').hidden = !fetching;
     var busyOther = a && a.kind !== 'sync-preview';
     $('#previewBtn').disabled = !!busyOther;
-    if (busyOther) $('#applyBtn').disabled = true; else Sync.paintDock();
+    if (busyOther) { Sync.disarm('有其他工作在跑'); $('#applyBtn').disabled = true; } else Sync.paintDock();
     paintFetchBtn(); paintWtBtn();
     if (LOG.sel) { if (a && a.kind !== 'sync-preview' && !LOG.userPicked && LOG.sel !== a.id && pages.current() === 'pg-log') { renderJobs(); pickJob(a.id); } else paintDetailHead(); }
   }
@@ -179,6 +179,8 @@
     var pv = null;            // 目前有效的預覽 { jobId, key, body, result, at }
     var pvRun = null;         // 正在跑的預覽 { id, key }
     var pvErr = null, pvTimer = null;
+    var armed = null;         // 先按了「預覽完自動開始」：{ key }＝按下當時的條件，改了就取消
+    var valTime = null;       // 最近一次驗證花的時間 { wait, repos }
     var api_ = {};
 
     /* ---- 目的 Repo 列 ---- */
@@ -248,10 +250,11 @@
       if (val) Object.keys(val.byPath).forEach(function (k) { val.byPath[k].fresh = false; });
       if (val) val.srcFresh = false;
       renderAll();
+      var t0 = Date.now();
       return api('/api/validate', { src: s, dstList: list, force: !!force }).then(function (r) {
         if (seq !== valSeq) return;
         validating = false;
-        if (!r.json || !r.json.src) { val = { src: { ok: false, error: errText(r) }, byPath: {}, srcFresh: true }; renderAll(); return; }
+        if (!r.json || !r.json.src) { val = { src: { ok: false, error: errText(r) }, byPath: {}, srcFresh: true }; renderAll(); disarm('驗證失敗'); return; }
         var by = {}, seen = {}, srcKey = normPath(s);
         (r.json.dsts || []).forEach(function (d, i) {
           var p = list[i], k = normPath(p);
@@ -261,9 +264,11 @@
         });
         val = { src: r.json.src, byPath: by, srcFresh: true };
         subsAll = (r.json.src.ok && r.json.src.submodulePaths) || [];
+        valTime = { wait: Date.now() - t0, repos: [r.json.src].concat((r.json.dsts || []).map(function (d) { return d.summary; })) };
         renderAll();
         schedulePreview(150);
-      }).catch(function () { if (seq === valSeq) { validating = false; renderAll(); } });
+        if (!previewBody().key) disarm(previewBody().why);
+      }).catch(function () { if (seq === valSeq) { validating = false; renderAll(); disarm('驗證失敗'); } });
     }
 
     function renderSrc() {
@@ -278,7 +283,7 @@
         '<dt>origin</dt><dd class="tb-mono" title="' + esc(a.origin) + '">' + esc(a.origin || '（沒有設定）') + '</dd>' +
         '<dt>origin 分支</dt><dd>' + fmtN(a.originRefs) + ' 個</dd>' +
         '<dt>Submodule</dt><dd>' + (sm.total ? fmtN(sm.total) + ' 個（已初始化 ' + fmtN(sm.initialized) + '）' : '沒有') + '</dd>' +
-        (a.dirty ? '<dt>工作目錄</dt><dd>' + fmtN(a.dirty) + ' 個未提交變更（不影響同步）</dd>' : '') + '</dl>';
+        (a.dirty ? '<dt>工作目錄</dt><dd>' + fmtN(a.dirty) + ' 個已追蹤的檔案有未提交變更（不影響同步）</dd>' : '') + '</dl>';
     }
 
     /* ---- Submodule ---- */
@@ -373,7 +378,7 @@
     function schedulePreview(delay) {
       clearTimeout(pvTimer);
       var b = previewBody();
-      if (pv && b.key && pv.key === b.key) { api_.wantPreview = false; renderPreview(); return; }
+      if (pv && b.key && pv.key === b.key) { api_.wantPreview = false; renderPreview(); settleArmed(); return; }
       pv = null; pvErr = null;
       renderPreview();
       if (!b.key) return;
@@ -385,16 +390,30 @@
       if (pvRun && pvRun.key === b.key) return;
       if (ST.active && ST.active.kind !== 'sync-preview') { api_.wantPreview = true; renderPreview(); return; }
       api_.wantPreview = false;
+      var at = Date.now();
       var go = function () {
         return api('/api/sync/preview', b.body).then(function (r) {
           if (r.status === 409) { api_.wantPreview = true; setTimeout(function () { if (api_.wantPreview && !(ST.active && ST.active.kind !== 'sync-preview')) runPreview(); }, 800); renderPreview(); return; }
-          if (!r.ok || !r.json) { pvErr = errText(r); renderPreview(); return; }
-          pvRun = { id: r.json.jobId, key: b.key, body: b.body };
+          if (!r.ok || !r.json) { pvErr = errText(r); renderPreview(); settleArmed(); return; }
+          pvRun = { id: r.json.jobId, key: b.key, body: b.body, at: at };
           renderPreview();
           pollPreview(pvRun);
         });
       };
       if (pvRun) { var old = pvRun; pvRun = null; cancelJob(old.id).then(go); } else go();
+    }
+    /* 分段計時的文字：只有時間和次數，沒有路徑，可以直接貼給別人看 */
+    function sec(ms) { return (n(ms) / 1000).toFixed(2) + ' 秒'; }
+    function timingLines(res) {
+      var out = [];
+      if (valTime) {
+        out.push('驗證 ' + sec(valTime.wait) + '（從送出到收到結果）');
+        valTime.repos.forEach(function (s, i) {
+          if (!s || !s.timing) return;
+          out.push('  ' + (i ? 'B' + i : 'A') + '：' + s.timing.map(function (x) { return x.name + ' ' + sec(x.ms) + '（git ' + n(x.git) + ' 次）'; }).join('、'));
+        });
+      }
+      return out.concat(res.timing || []);
     }
     function pollPreview(run) {
       api('/api/jobs?id=' + run.id + '&cursor=2147483647').then(function (r) {
@@ -405,10 +424,12 @@
         pvRun = null;
         if (j.state === 'Done') {
           var now = previewBody();
-          if (now.key === run.key) { pv = { jobId: j.id, key: run.key, body: run.body, result: j.result, at: Date.now() }; }
+          if (now.key === run.key) { pv = { jobId: j.id, key: run.key, body: run.body, result: j.result, at: Date.now(), timing: timingLines(j.result), took: Date.now() - run.at }; }
           else { schedulePreview(0); return; }
         } else if (j.state === 'Failed') pvErr = j.error || '預覽失敗';
+        else if (armed) disarm('預覽被停止');
         renderPreview();
+        settleArmed();
       }).catch(function () { setTimeout(function () { pollPreview(run); }, 1000); });
     }
     api_.wantPreview = false;
@@ -420,7 +441,7 @@
       $('#expandAll').hidden = !pv;
       if (pv) {
         var mins = Math.round((Date.now() - pv.at) / 60000);
-        $('#previewWhen').textContent = mins < 1 ? '剛剛' : mins + ' 分鐘前';
+        $('#previewWhen').textContent = (mins < 1 ? '剛剛' : mins + ' 分鐘前') + ' · 花 ' + (pv.took / 1000).toFixed(1) + ' 秒';
         renderResult(box, pv.result, pv.body);
       } else {
         $('#previewWhen').textContent = '';
@@ -429,7 +450,7 @@
         else if (!b.key) msg = '<div class="' + cls + '">' + esc(b.why) + '</div>';
         else if (api_.wantPreview) msg = '<div class="' + cls + '">等目前的工作結束後自動預覽</div>';
         else {
-          var p = pvRun && pvRun.total ? '（' + n(pvRun.done) + '／' + n(pvRun.total) + ' 個 Repo）' : '';
+          var p = pvRun && pvRun.total ? '（' + n(pvRun.done) + '／' + n(pvRun.total) + ' 個 Repo）' : pvRun && pvRun.phase ? '（' + esc(pvRun.phase) + '）' : '';
           msg = '<div class="' + cls + '">' + ic('loader').replace('<svg', '<svg class="gr-spin"') + ' 預覽中' + p + '…</div>';
         }
         box.innerHTML = msg;
@@ -464,7 +485,13 @@
         metric('warn', '略過', T.conf, skipSub.join('、') || '沒有') +
         metric('danger', '需要確認', force ? 0 : mis.length, !mis.length ? '沒有' : force ? misNames + ' 已打開一起執行' : misNames + ' 的 origin 不同') + '</div>';
       html += '<div class="gr-results">' + per.map(function (d, i) { return dstResult(d, i); }).join('') + '</div>';
+      html += '<details class="gr-timing"' + (openState['*timing'] ? ' open' : '') + '><summary>各步驟花多久</summary><pre class="tb-mono tb-small">' + esc(pv.timing.join('\n')) + '</pre>' +
+        '<button type="button" class="tb-btn tb-btn--sm" id="copyTiming">' + ic('copy', 14) + '複製計時</button></details>';
       box.innerHTML = html;
+      $('#previewBody .gr-timing').addEventListener('toggle', function () { openState['*timing'] = this.open; });
+      $('#copyTiming').onclick = function () {
+        navigator.clipboard.writeText(pv.timing.join('\n')).then(function () { tbToast('已複製計時', { kind: 'ok' }); }, function () { tbToast('無法複製，請直接選取文字', { kind: 'warn' }); });
+      };
       $$('#previewBody .gr-res').forEach(function (el) {
         el.addEventListener('toggle', function () { openState[el.dataset.k] = el.open; });
       });
@@ -534,14 +561,73 @@
         var b = previewBody();
         sub = pvErr ? '預覽失敗，修正後會自動重算。' : !b.key ? b.why : api_.wantPreview ? '等目前的工作結束後自動預覽。' : '預覽中…';
       }
+      // 還沒預覽完也能先按：按下去只是預約，跑完再照規則決定要不要開始
+      var waiting = !pv && !pvErr && (validating ? !!g0() : !!previewBody().key) && !api_.wantPreview;
+      if (armed) sub = '預覽中…完成後會自動開始同步。';
+      $('#applyLabel').textContent = armed ? '取消自動開始' : waiting ? '預覽完自動開始' : '執行同步';
       if (!busy) $('#dockSub').textContent = sub;
       else if (ST.active.kind === 'sync-apply') $('#dockSub').textContent = '同步中，可以切到別的分頁，完成會通知。';
-      $('#applyBtn').disabled = !can || !!busy;
+      $('#applyBtn').disabled = !(can || armed || waiting) || !!busy;
     }
-    $('#forceCb').onchange = function () { saveLastSoon(); if (pv) renderPreview(); else paintDock(); };
+
+    /* ---- 預約：預覽完自動開始 ---- */
+    function g0() { return src.value.trim() && dsts.some(function (d) { return d.trim(); }); }
+    // Submodule 用原始勾選比對：驗證完成前後「已初始化」的清單會變，但那不是使用者改的
+    function armKey() {
+      var s = api_.state();
+      s.subs = subSel === null ? null : Array.from(subSel).sort();
+      return JSON.stringify(s);
+    }
+    function disarm(why) {
+      if (!armed) return;
+      armed = null;
+      if (why) tbToast('沒有自動開始同步：' + why, { kind: 'warn' });
+      paintDock();
+    }
+    // 只有完全不需要人看過的預覽才自動開始；其他情況停下來，由使用者自己按「執行同步」
+    function armBlocker() {
+      if (pvErr) return '預覽失敗';
+      if (!pv) return '沒有預覽結果';
+      var bad = dsts.some(function (d, i) { return d.trim() && rowState(i).st !== 'ok'; });
+      var per = pv.result.perDst || [], t = sumRunnable(pv.result, false);
+      if (bad || per.some(function (d) { return d.fatal || d.originMismatch; })) return '有目的 Repo 不能用或 origin 不同，請確認後再執行';
+      if (t.rewind) return '有 ' + t.rewind + ' 筆會把 B 改回 A 的位置，請確認後再執行';
+      if (n(pv.result.totalConflict)) return '有 ' + fmtN(pv.result.totalConflict) + ' 筆衝突、分岔或 B 比較新，請看過再執行';
+      if (!(t.add + t.upd)) return '沒有要同步的內容';
+      return '';
+    }
+    function settleArmed() {
+      if (!armed) return;
+      if (armed.key !== armKey()) { disarm('條件改過了'); return; }
+      if (pvRun || validating) return;   // 還在跑
+      var why = armBlocker();
+      if (why) { disarm(why); return; }
+      armed = null;
+      paintDock();
+      startApply(pv, false);
+    }
+    function arm() {
+      var key = armKey(), count = dsts.filter(function (d) { return d.trim(); }).length;
+      tbConfirm({ title: '預覽完自動開始', accept: '預覽完自動開始',
+        message: '預覽完成後，直接把 ' + base(src.value.trim()) + ' 同步到 ' + count + ' 個 Repo。預覽失敗、有衝突或略過的分支、origin 不同、會把 B 改回舊位置時，不會自動開始，會停下來等你確認。' }).then(function (ok) {
+        if (!ok) return;
+        if (key !== armKey()) { tbToast('條件改過了，請再按一次', { kind: 'warn' }); return; }
+        if (ST.active && ST.active.kind !== 'sync-preview') { tbToast('有其他工作在跑，等它結束再按', { kind: 'warn' }); return; }
+        armed = { key: key };
+        paintDock();
+        if (pv || pvErr) settleArmed();   // 確認視窗開著的時候預覽已經跑完
+      });
+    }
+    function startApply(snap, force) {
+      return startJob('/api/sync/apply', Object.assign({}, snap.body, { jobId: snap.jobId, forceOrigin: force })).then(function (r) {
+        if (r && r.error === 'planStale') { tbToast('條件和預覽時不一樣，已重新預覽', { kind: 'warn' }); pv = null; schedulePreview(0); }
+      });
+    }
+    $('#forceCb').onchange = function () { disarm('條件改過了'); saveLastSoon(); if (pv) renderPreview(); else paintDock(); };
     $('#previewBtn').onclick = function () { pv = null; validate(true); };
     $('#applyBtn').onclick = function () {
-      if (!pv) return;
+      if (armed) { disarm(); return; }
+      if (!pv) { arm(); return; }
       var force = $('#forceCb').checked, t = sumRunnable(pv.result, force);
       var mis = (pv.result.perDst || []).filter(function (d) { return d.originMismatch && !d.fatal; });
       var msg = '把 ' + base(pv.body.src) + ' 同步到 ' + t.dsts + ' 個 Repo：新增 ' + fmtN(t.add) + '、更新 ' + fmtN(t.upd) + '。';
@@ -550,14 +636,13 @@
       var snap = pv;
       tbConfirm({ title: '執行同步', message: msg, accept: '執行同步', danger: !!t.rewind }).then(function (ok) {
         if (!ok || pv !== snap) return;
-        startJob('/api/sync/apply', Object.assign({}, snap.body, { jobId: snap.jobId, forceOrigin: force })).then(function (r) {
-          if (r && r.error === 'planStale') { tbToast('條件和預覽時不一樣，已重新預覽', { kind: 'warn' }); pv = null; schedulePreview(0); }
-        });
+        startApply(snap, force);
       });
     };
 
     /* ---- 任何變動 ---- */
     function changed(needValidate) {
+      disarm('條件改過了');
       renderDsts();
       if (needValidate) { validating = !!src.value.trim(); renderAll(); validateSoon(false); }
       else { renderAll(); schedulePreview(400); }
@@ -577,7 +662,9 @@
         headsPrefix: $('#optHeadsPrefix').value.trim(), forceAlways: $('#forceCb').checked,
         subs: subSel === null ? null : Array.from(initSubs().filter(function (x) { return subSel.has(x.path.toLowerCase()); }).map(function (x) { return x.path; })) };
     };
+    api_.disarm = disarm;
     api_.apply = function (s) {
+      disarm('換了設定檔');
       s = s || {};
       src.value = s.src || '';
       dsts = (s.dsts && s.dsts.length ? s.dsts : ['']).slice();
