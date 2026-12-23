@@ -19,6 +19,7 @@
 ### 修正
 
 - 勾選「包含 Submodule」時，只要 A 或 B 沒有任何 Submodule，預覽就會失敗並顯示「無法讀取 Submodule 清單」。現在會照常比對主 Repo；真的讀不到清單時仍會報錯。
+- repo 裡有 Submodule，但 `.gitmodules` 不見了或漏列時，會顯示「無法讀取 Submodule 清單」和 Git 的原因。以前會當成沒有 Submodule，不同步也不提醒。
 
 ## [1.3.0] - 2026-12-18
 

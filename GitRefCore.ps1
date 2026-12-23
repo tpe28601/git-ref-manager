@@ -31,6 +31,35 @@ function Invoke-Git {
     [pscustomobject]@{ Code = $code; Lines = $lines; Text = ($lines -join "`n") }
 }
 
+function Invoke-GitRaw([string[]]$Repos, [string]$Arguments) {
+    # 在每個 Repo 跑同一個指令（最多同時 8 個），依序回傳結束代碼與整段 UTF-8 輸出（給 -z 用）。
+    # 輸出很大時比逐行快，也不受主控台編碼影響。
+    $exe = [string](@(Get-Command git -CommandType Application)[0].Source)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt $Repos.Count; $i += 8) {
+        $running = @(foreach ($repo in $Repos[$i..([Math]::Min($i + 7, $Repos.Count - 1))]) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = $Arguments
+            $psi.WorkingDirectory = $repo
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            [pscustomobject]@{ Proc = $proc; Err = $proc.StandardError.ReadToEndAsync() }
+        })
+        foreach ($r in $running) {
+            $text = $r.Proc.StandardOutput.ReadToEnd()
+            [void]$r.Err.Result
+            $r.Proc.WaitForExit()
+            [pscustomobject]@{ Code = $r.Proc.ExitCode; Text = $text }
+            $r.Proc.Dispose()
+            $script:GitStat.Count++
+        }
+    }
+    $script:GitStat.Ms += $sw.Elapsed.TotalMilliseconds
+}
+
 # ---------------- 分段計時 ----------------
 
 function New-PhaseTimer {
@@ -243,47 +272,53 @@ function Get-InitializedSubmodulePaths([string]$Repo, $Known) {
     return @($list | Where-Object { $_.initialized -and (Test-SubmoduleReady (Join-Path $Repo $_.path)) } | ForEach-Object { [string]$_.path })
 }
 
-function Add-SubmoduleChildren([string]$Repo, [string]$Prefix, $List) {
-    # 直接讀 .gitmodules、設定與 index，結果和 git submodule status --recursive 相同，
+$script:ListIndexArgs = 'ls-files -s -z'
+
+function Add-SubmoduleChildren([string]$Repo, [string]$Prefix, $List, $Index) {
+    # 直接讀 index、.gitmodules 與設定，結果和 git submodule status --recursive 相同，
     # 但不必替每個 Submodule 跑 git describe（大 Repo 很慢）。讀不懂就回 $false，由呼叫端改用原本的指令。
-    if (-not (Test-Path -LiteralPath (Join-Path $Repo '.gitmodules') -PathType Leaf)) { return $true }
-    $r = Invoke-Git -Repo $Repo -GitArgs @('config', '-f', '.gitmodules', '--get-regexp', '^submodule\..*\.path$') -AllowFail
-    if ($r.Code -eq 1) { return $true }
+    # 有沒有 Submodule 以 index 為準：.gitmodules 遺失或漏列時不能當成沒有。
+    # $Index：上一層已經讀好的 index（同一層的 Submodule 一起讀比較快）。
+    if ($null -eq $Index) { $Index = Invoke-GitRaw $Repo $script:ListIndexArgs }
+    if ($Index.Code -ne 0) { return $false }
+    # 樣式以固定文字開頭，幾十萬個檔案的 index 才找得快
+    $found = [regex]::Matches($Index.Text, '160000 (?<=(?:^|\0)160000 )[0-9a-f]+ (\d)\t([^\0]+)')
+    if ($found.Count -eq 0) { return $true }
+    $r = Invoke-GitRaw $Repo 'config -f .gitmodules -z --get-regexp ^submodule\..*\.path$'
     if ($r.Code -ne 0) { return $false }
     $nameOf = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
-    foreach ($line in @($r.Lines)) { if ($line -match '^submodule\.(.*?)\.path (.+)$') { $nameOf[$matches[2].TrimEnd('/')] = $matches[1] } }
-    if ($nameOf.Count -eq 0) { return $false }
-    $c = Invoke-Git -Repo $Repo -GitArgs @('config', '--get-regexp', '^submodule\.(.*\.)?(url|active)$') -AllowFail
+    foreach ($m in [regex]::Matches($r.Text, '(?:^|\0)submodule\.([^\0]*?)\.path\n([^\0]+)')) { $nameOf[$m.Groups[2].Value.TrimEnd('/')] = $m.Groups[1].Value }
+    $c = Invoke-GitRaw $Repo 'config -z --get-regexp ^submodule\.(.*\.)?(url|active)$'
     if ($c.Code -ne 0 -and $c.Code -ne 1) { return $false }
     $url = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
     $active = [System.Collections.Generic.Dictionary[string,bool]]::new([System.StringComparer]::Ordinal)
-    foreach ($line in @($c.Lines)) {
-        if ($line -match '^submodule\.active( |$)') { return $false }   # 用路徑規則決定，交給 git 判斷
-        if ($line -match '^submodule\.(.*)\.url( |$)') { [void]$url.Add($matches[1]) }
-        elseif ($line -match '^submodule\.(.*?)\.active(?: (.*))?$') { $active[$matches[1]] = (@('false', 'no', 'off', '0') -notcontains [string]$matches[2]) }
-    }
-    $paths = @($nameOf.Keys)
-    $found = New-Object 'System.Collections.Generic.List[object]'
-    for ($i = 0; $i -lt $paths.Count; $i += 100) {
-        $part = @($paths[$i..([Math]::Min($i + 99, $paths.Count - 1))])
-        $l = Invoke-Git -Repo $Repo -GitArgs (@('--literal-pathspecs', '-c', 'core.quotePath=false', 'ls-files', '-s', '--') + $part) -AllowFail
-        if ($l.Code -ne 0) { return $false }
-        foreach ($line in @($l.Lines)) {
-            if ($line -notmatch '^160000 [0-9a-f]+ (\d)\t(.+)$') { continue }
-            $found.Add([pscustomobject]@{ Stage = [int]$matches[1]; Path = $matches[2] }) | Out-Null
-        }
+    foreach ($item in $c.Text.Split([char]0)) {
+        $key, $value = $item -split "`n", 2
+        if ($key -eq 'submodule.active') { return $false }   # 用路徑規則決定，交給 git 判斷
+        if ($key -match '^submodule\.(.*)\.url$') { [void]$url.Add($matches[1]) }
+        elseif ($key -match '^submodule\.(.*)\.active$') { $active[$matches[1]] = (@('false', 'no', 'off', '0') -notcontains [string]$value) }
     }
     $seen = @{}
+    $children = New-Object 'System.Collections.Generic.List[object]'
     foreach ($e in $found) {
-        $p = [string]$e.Path
-        if ($seen.ContainsKey($p) -or -not $nameOf.ContainsKey($p)) { continue }
+        $p = $e.Groups[2].Value
+        if (-not $nameOf.ContainsKey($p)) { return $false }
+        if ($seen.ContainsKey($p)) { continue }
         $seen[$p] = $true
         $name = $nameOf[$p]
         $on = if ($active.ContainsKey($name)) { $active[$name] } else { $url.Contains($name) }
         $full = Join-Path $Repo $p
-        $ready = ($e.Stage -eq 0 -and $on -and (Test-SubmoduleReady $full))
-        $List.Add([pscustomobject]@{ path = $Prefix + $p; initialized = [bool]$ready }) | Out-Null
-        if ($ready -and -not (Add-SubmoduleChildren $full ($Prefix + $p + '/') $List)) { return $false }
+        $children.Add([pscustomobject]@{ Path = $p; Full = $full; Ready = [bool]($e.Groups[1].Value -eq '0' -and $on -and (Test-SubmoduleReady $full)) }) | Out-Null
+    }
+    $ready = @($children | Where-Object { $_.Ready })
+    $indexes = @()
+    if ($ready.Count -gt 0) { $indexes = @(Invoke-GitRaw @($ready | ForEach-Object { $_.Full }) $script:ListIndexArgs) }
+    $n = 0
+    foreach ($child in $children) {
+        $List.Add([pscustomobject]@{ path = $Prefix + $child.Path; initialized = $child.Ready }) | Out-Null
+        if (-not $child.Ready) { continue }
+        if (-not (Add-SubmoduleChildren $child.Full ($Prefix + $child.Path + '/') $List $indexes[$n])) { return $false }
+        $n++
     }
     return $true
 }
@@ -294,7 +329,10 @@ function Get-SubmoduleStatusList([string]$Repo) {
     $fast = New-Object 'System.Collections.Generic.List[object]'
     if (Add-SubmoduleChildren $Repo '' $fast) { return @($fast.ToArray()) }
     $r = Invoke-Git -Repo $Repo -GitArgs @('submodule','status','--recursive') -AllowFail
-    if ($r.Code -ne 0) { throw "無法讀取 Submodule 清單：$Repo" }
+    if ($r.Code -ne 0) {
+        $why = [string](@($r.Lines) -match '^fatal:' | Select-Object -Last 1)
+        throw ("無法讀取 Submodule 清單：$Repo" + $(if ($why) { "（$why）" } else { '' }))
+    }
     $seen = @{}
     $list = New-Object 'System.Collections.Generic.List[object]'
     foreach ($line in @($r.Lines)) {
@@ -336,22 +374,20 @@ function Get-RepoSummary([string]$Repo, [bool]$WithDirty = $true) {
         $subOk = $true
         $subTotal = 0; $subInit = 0
         $subPaths = @()
-        if (Test-Path -LiteralPath (Join-Path $root '.gitmodules')) {
-            # 單趟 --recursive 同時供完整清單與計數：無 '/' 的條目即頂層 Submodule，
-            # 維持舊版非遞迴輸出的 total/initialized 顯示語意，省掉第二次 git 行程。
-            try { $subPaths = @(Get-SubmoduleStatusList $root) } catch { $subOk = $false }
-            if (-not $subOk) {
-                # 遞迴掃描失敗（例如某顆子模块工作樹損壞讓 --recursive fatal）：
-                # 退回非遞迴計數，避免有 .gitmodules 的 Repo 靜默報 0 顆。
-                $sm = Invoke-Git -Repo $root -GitArgs @('submodule','status') -AllowFail
-                foreach ($l in @($sm.Lines)) {
-                    if ($l -match '^\s*[ +\-U][0-9a-fA-F]{40,64}') { $subTotal++; if (-not $l.StartsWith('-')) { $subInit++ } }
-                }
-            } else {
-                # 計數與 Web 的 Submodule 勾選清單用同一份（遞迴、含巢狀），畫面上的數字才對得起來。
-                # 舊版用「路徑沒有 /」判斷頂層，放在子資料夾的頂層 Submodule（如 Intel/FspBinPkg）會漏算。
-                foreach ($sp in $subPaths) { $subTotal++; if ($sp.initialized) { $subInit++ } }
+        # 單趟 --recursive 同時供完整清單與計數：無 '/' 的條目即頂層 Submodule，
+        # 維持舊版非遞迴輸出的 total/initialized 顯示語意，省掉第二次 git 行程。
+        try { $subPaths = @(Get-SubmoduleStatusList $root) } catch { $subOk = $false }
+        if (-not $subOk) {
+            # 遞迴掃描失敗（例如某顆子模块工作樹損壞讓 --recursive fatal）：
+            # 退回非遞迴計數，避免有 Submodule 的 Repo 靜默報 0 顆。
+            $sm = Invoke-Git -Repo $root -GitArgs @('submodule','status') -AllowFail
+            foreach ($l in @($sm.Lines)) {
+                if ($l -match '^\s*[ +\-U][0-9a-fA-F]{40,64}') { $subTotal++; if (-not $l.StartsWith('-')) { $subInit++ } }
             }
+        } else {
+            # 計數與 Web 的 Submodule 勾選清單用同一份（遞迴、含巢狀），畫面上的數字才對得起來。
+            # 舊版用「路徑沒有 /」判斷頂層，放在子資料夾的頂層 Submodule（如 Intel/FspBinPkg）會漏算。
+            foreach ($sp in $subPaths) { $subTotal++; if ($sp.initialized) { $subInit++ } }
         }
         Add-PhaseTime $timer 'Submodule 清單'
         $commonDir = ''

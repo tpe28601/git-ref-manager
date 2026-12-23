@@ -265,6 +265,37 @@ Describe '預覽加速（Submodule 清單、分支方向、快取、計時）' {
         $s.ok | Should -BeTrue
         $s.submodulesOk | Should -BeFalse
     }
+    It 'index 有 Submodule，但 .gitmodules <Name>：要報錯，不能當成沒有' -TestCases @(
+        @{ Name = '不存在'; Kind = 'missing' }
+        @{ Name = '是資料夾'; Kind = 'folder' }
+        @{ Name = '沒有任何路徑'; Kind = 'nopath' }
+        @{ Name = '只列出其中一個'; Kind = 'partial' }
+    ) {
+        $r = New-TestRepo "map-$Kind"
+        $gm = Join-Path $r '.gitmodules'
+        git -C $r update-index --add --cacheinfo "160000,$($script:C1),Pkg/x" --cacheinfo "160000,$($script:C1),Pkg/中文 y"
+        if ($Kind -eq 'folder') { New-Item -ItemType Directory -Path $gm | Out-Null }
+        if ($Kind -eq 'nopath') { Set-Content -Path $gm -Value '[submodule "x"]', 'url = ../x' }
+        if ($Kind -eq 'partial') { Set-Content -Path $gm -Value '[submodule "x"]', 'path = Pkg/x', 'url = ../x' }
+        { Get-InitializedSubmodulePaths $r } | Should -Throw '*無法讀取 Submodule 清單*no submodule mapping*'
+        $s = Get-RepoSummary $r
+        $s.ok | Should -BeTrue
+        $s.submodulesOk | Should -BeFalse
+    }
+    It '巢狀 Submodule 缺少 .gitmodules 對應時也要報錯' {
+        $sub = Join-Path $script:Main 'Pkg/S1'
+        git -C $sub update-index --add --cacheinfo "160000,$($script:C1),deep"
+        try { { Get-InitializedSubmodulePaths $script:Main } | Should -Throw '*無法讀取 Submodule 清單*' }
+        finally { git -C $sub update-index --force-remove deep }
+        @(Get-InitializedSubmodulePaths $script:Main).Count | Should -Be 2
+    }
+    It '.gitmodules 有列、index 沒有的路徑不算 Submodule；中文路徑照常列出' {
+        $r = New-TestRepo 'map-extra'
+        git -C $r update-index --add --cacheinfo "160000,$($script:C1),Pkg/中文 y"
+        git -C $r config -f .gitmodules submodule.gone.path Pkg/gone
+        git -C $r config -f .gitmodules submodule.y.path 'Pkg/中文 y'
+        (@(Get-SubmoduleStatusList $r) | ForEach-Object { "$($_.path)|$($_.initialized)" }) -join ';' | Should -BeExactly 'Pkg/中文 y|False'
+    }
     It '預覽：A 有、B 沒有 Submodule 時照常列出主 Repo（子行程）' {
         $b = New-TestRepo 'preview-b'
         $dir = Join-Path $TestDrive 'job'
