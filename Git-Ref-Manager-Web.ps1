@@ -926,6 +926,8 @@ function Send-Response($hctx, [int]$code, [string]$contentType, [byte[]]$bodyByt
         $resp.Headers.Add('X-Content-Type-Options', 'nosniff')
         $resp.Headers.Add('Content-Security-Policy', $csp)
         $resp.Headers.Add('Referrer-Policy', 'no-referrer')
+        # 請瀏覽器給這個 origin 獨立的執行緒：工具之間、工具和 Hub 不會互相拖慢
+        $resp.Headers.Add('Origin-Agent-Cluster', '?1')
         $resp.ContentLength64 = $bodyBytes.Length
         if ($bodyBytes.Length -gt 0) { $resp.OutputStream.Write($bodyBytes, 0, $bodyBytes.Length) }
     } finally {
