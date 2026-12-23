@@ -1276,8 +1276,8 @@ function Route-Request($req, $ctx) {
             foreach ($p in $paths) {
                 try {
                     $root = Get-GitRoot ([string]$p)
-                    $subs = Get-SubmoduleStatusList $root   # 失敗回 $null：對前端維持空清單（與舊行為一致）
-                    if ($null -eq $subs) { $subs = @() }
+                    $subs = @()
+                    try { $subs = @(Get-SubmoduleStatusList $root) } catch { }   # 失敗：對前端維持空清單（與舊行為一致）
                     $items += [pscustomobject]@{ path = [string]$p; ok = $true; subs = @($subs) }
                 } catch {
                     $items += [pscustomobject]@{ path = [string]$p; ok = $false; error = $_.Exception.Message }

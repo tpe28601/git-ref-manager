@@ -236,6 +236,54 @@ Describe '預覽加速（Submodule 清單、分支方向、快取、計時）' {
         $list = @(Get-SubmoduleStatusList $script:Main)
         ($list | ForEach-Object { "$($_.path)|$($_.initialized)" }) -join ';' | Should -BeExactly 'Pkg/S 2|True;Pkg/S1|True;Pkg/S3|False'
     }
+    It '沒有 Submodule 是空清單，不是讀取失敗（重掃、沿用驗證清單都一樣）' {
+        $empty = New-TestRepo 'nosubs'
+        @(Get-SubmoduleStatusList $empty).Count | Should -Be 0
+        @(Get-InitializedSubmodulePaths $empty).Count | Should -Be 0
+        @(Get-InitializedSubmodulePaths $empty @()).Count | Should -Be 0
+        @(Get-FetchTargets $empty $true).Count | Should -Be 1
+        # .gitmodules 還在，但裡面已經沒有 Submodule
+        Set-Content -Path (Join-Path $empty '.gitmodules') -Value '# empty'
+        @(Get-InitializedSubmodulePaths $empty).Count | Should -Be 0
+        $s = Get-RepoSummary $empty
+        $s.submodulesOk | Should -BeTrue
+        $s.submodules.total | Should -Be 0
+    }
+    It '全部都沒初始化也是空清單' {
+        $none = New-TestRepo 'allout'
+        git -C $none -c protocol.file.allow=always submodule add -q $script:Sub 'Pkg/S1' 2>&1 | Out-Null
+        git -C $none submodule deinit -q -f 'Pkg/S1' 2>&1 | Out-Null
+        @(Get-InitializedSubmodulePaths $none).Count | Should -Be 0
+    }
+    It '真的讀不到 Submodule 清單時要報錯，驗證摘要標示不完整' {
+        $bad = New-TestRepo 'badsubs'
+        git -C $bad update-index --add --cacheinfo "160000,$($script:C1),Pkg/x"
+        Set-Content -Path (Join-Path $bad '.gitmodules') -Value '[submodule "x'
+        { Get-SubmoduleStatusList $bad } | Should -Throw '*無法讀取 Submodule 清單*'
+        { Get-InitializedSubmodulePaths $bad } | Should -Throw '*無法讀取 Submodule 清單*'
+        $s = Get-RepoSummary $bad
+        $s.ok | Should -BeTrue
+        $s.submodulesOk | Should -BeFalse
+    }
+    It '預覽：A 有、B 沒有 Submodule 時照常列出主 Repo（子行程）' {
+        $b = New-TestRepo 'preview-b'
+        $dir = Join-Path $TestDrive 'job'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $web = Join-Path $PSScriptRoot '..\Git-Ref-Manager-Web.ps1'
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $web).Path, [ref]$null, [ref]$null)
+        $names = 'Invoke-PreviewChild', 'Get-UpdateChanges'
+        $defs = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $names -contains $x.Name }, $true)
+        . ([scriptblock]::Create((@($defs | ForEach-Object { $_.Extent.Text }) -join "`n")))
+        function Write-ChildLog { }
+        function Write-ChildProgress { }
+        function Write-JsonFile { }
+        foreach ($lists in @(), @([pscustomobject]@{ path = $b; list = @() })) {
+            foreach ($pair in @($script:Main, $b), @($b, $script:Main)) {
+                $body = [pscustomobject]@{ src = $pair[0]; dstList = @($pair[1]); includeOrigin = $false; includeHeads = $true; recurse = $true; subLists = $lists }
+                { Invoke-PreviewChild $body @{ Dir = $dir } } | Should -Not -Throw
+            }
+        }
+    }
     It 'active=false 的 Submodule 當成沒初始化' {
         git -C $script:Main config 'submodule.Pkg/S1.active' false
         try { @(Get-SubmoduleStatusList $script:Main | Where-Object { $_.path -eq 'Pkg/S1' })[0].initialized | Should -BeFalse }

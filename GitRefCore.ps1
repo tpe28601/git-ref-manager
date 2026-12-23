@@ -237,8 +237,9 @@ function Test-SubmoduleReady([string]$Folder) {
 function Get-InitializedSubmodulePaths([string]$Repo, $Known) {
     # 遞迴列出「已初始化」的 Submodule 相對路徑；未初始化(-)與衝突(U)一律略過。
     # $Known：剛驗證過的清單（Get-SubmoduleStatusList 的結果），有給就不重掃。
-    $list = if ($null -ne $Known) { @($Known) } else { Get-SubmoduleStatusList $Repo }
-    if ($null -eq $list) { throw "無法讀取 Submodule 清單：$Repo" }
+    # 不能寫成 $list = if (...) { @() }：空陣列經過 if 會變成 $null。
+    $list = @()
+    if ($null -ne $Known) { $list = @($Known) } else { $list = @(Get-SubmoduleStatusList $Repo) }
     return @($list | Where-Object { $_.initialized -and (Test-SubmoduleReady (Join-Path $Repo $_.path)) } | ForEach-Object { [string]$_.path })
 }
 
@@ -289,11 +290,11 @@ function Add-SubmoduleChildren([string]$Repo, [string]$Prefix, $List) {
 
 function Get-SubmoduleStatusList([string]$Repo) {
     # 遞迴列出所有 Submodule 相對路徑與初始化狀態（含未初始化 '-' 與衝突 'U'），供 Web 勾選清單用。
-    # 掃描失敗回傳 $null（區別於「沒有 Submodule」的空清單），讓呼叫端能退守或標示。
+    # 掃描失敗會丟例外；沒有 Submodule 就不輸出任何東西，呼叫端用 @() 接（PowerShell 分不出空清單和 $null）。
     $fast = New-Object 'System.Collections.Generic.List[object]'
     if (Add-SubmoduleChildren $Repo '' $fast) { return @($fast.ToArray()) }
     $r = Invoke-Git -Repo $Repo -GitArgs @('submodule','status','--recursive') -AllowFail
-    if ($r.Code -ne 0) { return $null }
+    if ($r.Code -ne 0) { throw "無法讀取 Submodule 清單：$Repo" }
     $seen = @{}
     $list = New-Object 'System.Collections.Generic.List[object]'
     foreach ($line in @($r.Lines)) {
@@ -338,20 +339,17 @@ function Get-RepoSummary([string]$Repo, [bool]$WithDirty = $true) {
         if (Test-Path -LiteralPath (Join-Path $root '.gitmodules')) {
             # 單趟 --recursive 同時供完整清單與計數：無 '/' 的條目即頂層 Submodule，
             # 維持舊版非遞迴輸出的 total/initialized 顯示語意，省掉第二次 git 行程。
-            $subPaths = Get-SubmoduleStatusList $root
-            if ($null -eq $subPaths) {
+            try { $subPaths = @(Get-SubmoduleStatusList $root) } catch { $subOk = $false }
+            if (-not $subOk) {
                 # 遞迴掃描失敗（例如某顆子模块工作樹損壞讓 --recursive fatal）：
                 # 退回非遞迴計數，避免有 .gitmodules 的 Repo 靜默報 0 顆。
                 $sm = Invoke-Git -Repo $root -GitArgs @('submodule','status') -AllowFail
                 foreach ($l in @($sm.Lines)) {
                     if ($l -match '^\s*[ +\-U][0-9a-fA-F]{40,64}') { $subTotal++; if (-not $l.StartsWith('-')) { $subInit++ } }
                 }
-                $subPaths = @()
-                $subOk = $false
             } else {
                 # 計數與 Web 的 Submodule 勾選清單用同一份（遞迴、含巢狀），畫面上的數字才對得起來。
                 # 舊版用「路徑沒有 /」判斷頂層，放在子資料夾的頂層 Submodule（如 Intel/FspBinPkg）會漏算。
-                $subPaths = @($subPaths)
                 foreach ($sp in $subPaths) { $subTotal++; if ($sp.initialized) { $subInit++ } }
             }
         }
